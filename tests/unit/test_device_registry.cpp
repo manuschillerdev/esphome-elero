@@ -882,6 +882,24 @@ TEST_F(DeviceRegistryTest, Loop_CoverAutoStopsAtTargetPosition) {
     EXPECT_EQ(cover.target_position, cover_sm::NO_TARGET);
 }
 
+TEST_F(DeviceRegistryTest, RemovingCommandRouteCancelsTimedTargetWhileCoverMoves) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    auto *dev = add_cover();
+    registry_.on_rf_packet(make_status_pkt(dev->config.dst_address, pkt::state::BOTTOM), mock_time_.millis());
+    ASSERT_TRUE(registry_.set_cover_position(*dev, 0.5f));
+    mock_time_.advance(1000);
+    tick_registry();
+
+    std::vector<uint32_t> unsaved;
+    ASSERT_TRUE(registry_.forget_control_link(dev->command_link(), unsaved));
+    const auto &cover = std::get<CoverDevice>(dev->logic);
+    EXPECT_EQ(cover.target_position, cover_sm::NO_TARGET);
+    mock_time_.advance(4000);
+    tick_registry();
+    EXPECT_TRUE(cover_sm::is_moving(cover.state));
+}
+
 TEST_F(DeviceRegistryTest, Loop_CoverMovementTimeout) {
     auto *dev = add_cover();
     registry_.command_cover(*dev, pkt::command::UP);
@@ -1883,6 +1901,36 @@ TEST_F(DeviceRegistryTest, CommandSavedGroup_PartitionsByRemote) {
     EXPECT_EQ(first.front().frame_data[1], 3);
     EXPECT_EQ(second.front().num_dests, 0);
     EXPECT_GE(adapter_.state_changed.size(), 3u);
+}
+
+TEST_F(DeviceRegistryTest, RestoreGroupAfterDeviceDeletionReachedFlashFirst) {
+    const uint32_t kept = 0xA00001;
+    const uint32_t deleted = 0xA00002;
+    restore_saved_devices({make_cover_config(kept)});
+    auto stale = make_group_config("pair", "Pair", {kept, deleted});
+    auto saved = preferences_.make_preference<NvsGroupConfig>(esphome::fnv1_hash(nvs_pref_key::GROUP));
+    ASSERT_TRUE(saved.save(&stale));
+
+    DeviceRegistry reboot;
+    reboot.set_nvs_enabled(true);
+    reboot.restore_all();
+    const auto *group = reboot.find_group("pair");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(group->member_count, 1u);
+    EXPECT_EQ(group->device_ids[0], kept);
+    ASSERT_TRUE(saved.load(&stale));
+    EXPECT_EQ(stale.member_count, 1u);
+}
+
+TEST_F(DeviceRegistryTest, GroupMembersWithoutRoutesDoNotCountTowardRadioPacketLimit) {
+    auto group = make_group_config("all", "All", {});
+    for (uint32_t i = 0; i <= pkt::GROUP_MAX_DESTS; ++i) {
+        auto config = make_cover_config_ch(0xA00001 + i, 0, 0);
+        ASSERT_NE(registry_.upsert(config), nullptr);
+        group.device_ids[group.member_count++] = config.dst_address;
+    }
+    ASSERT_NE(registry_.upsert_group(group), nullptr);
+    EXPECT_FALSE(registry_.command_saved_group("all", pkt::command::UP));
 }
 
 TEST_F(DeviceRegistryTest, RemoveDevice_PrunesSavedGroups) {

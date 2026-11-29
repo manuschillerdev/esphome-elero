@@ -1,6 +1,7 @@
 /// @file device_registry.cpp
 /// @brief DeviceRegistry implementation — CRUD, NVS, RF dispatch, loop, observer notification.
 
+#include <algorithm>
 #include <cinttypes>
 #include <esp_timer.h>
 #include "device_registry.h"
@@ -101,6 +102,16 @@ void DeviceRegistry::update_hub_display_name_() {
                                                    : hub_name_override_;
 }
 
+// A group's saved members are device addresses. Keep their order when pruning.
+static bool prune_group_members(NvsGroupConfig &group, auto should_remove) {
+    auto *end = group.device_ids + group.member_count;
+    auto *kept = std::remove_if(group.device_ids, end, should_remove);
+    if (kept == end) return false;
+    std::fill(kept, end, 0);
+    group.member_count = static_cast<uint8_t>(kept - group.device_ids);
+    return true;
+}
+
 void DeviceRegistry::restore_all() {
     if (!prefs_initialized_) {
         init_preferences();
@@ -139,11 +150,20 @@ void DeviceRegistry::restore_all() {
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
         NvsGroupConfig group{};
         if (group_prefs_[i].load(&group) && group.is_valid()) {
+            // A device deletion can reach flash before its group edit does.
+            const bool pruned = complete && prune_group_members(group, [this](uint32_t address) {
+                return address != 0 && find(address) == nullptr;
+            });
+            if (pruned && group.member_count == 0) {
+                clear_group_slot_(groups_[i]);
+                continue;
+            }
             std::string error;
             if (!validate_group_(group, &error)) {
                 ESP_LOGW(TAG, "Skipping invalid group '%s': %s", group.id, error.c_str());
                 continue;
             }
+            if (pruned) persist_group_(group, i);
             groups_[i] = group;
             ++restored_groups;
             ESP_LOGI(TAG, "Restored group '%s' (%s, %u members)",
@@ -196,7 +216,10 @@ void DeviceRegistry::setup_adapters() {
 Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<ControlLinks> links) {
     Device *existing = find(config.dst_address, config.type);
     Device *slot = existing ? existing : find_free_slot_();
-    if (!slot) return nullptr;
+    if (!slot) {
+        ESP_LOGE(TAG, "No free device slot for 0x%06" PRIx32, config.dst_address);
+        return nullptr;
+    }
 
     if (config.is_cover() && (config.src_address > 0xffffff || (config.src_address == 0 && config.channel != 0)))
         return nullptr;
@@ -238,6 +261,9 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
             cancel_pending_commands_(*existing);
         }
         update_device_config(*existing, stored);
+        if (existing->is_cover() && !existing->has_command_route()) {
+            std::get<CoverDevice>(existing->logic).target_position = cover_sm::NO_TARGET;
+        }
         existing->additional_links = std::move(*links);
         notify_config_changed_(*existing);
         // A capability change can add state topics without changing the motor's
@@ -989,16 +1015,7 @@ void DeviceRegistry::loop_cover_(Device &dev, CoverDevice &cover, uint32_t now) 
         }
         // Don't send stop for fully open/closed — the blind handles those endpoints
         if (at_target && cover.target_position > cover_sm::POSITION_CLOSED && cover.target_position < cover_sm::POSITION_OPEN) {
-            cancel_pending_commands_(dev);
-            (void) enqueue_or_warn_(dev, packet::command::STOP,
-                                    packet::button::PACKETS,
-                                    packet::msg_type::COMMAND,
-                                    "loop_cover(target_stop)");
-            (void) enqueue_check_(dev, "loop_cover(target_stop)");
-            cover.last_motion_command_us = esp_timer_get_time();
-            cover.state = cover_sm::on_command(cover.state, packet::command::STOP, now, ctx);
-            state_type_changed = true;
-            cover.target_position = cover_sm::NO_TARGET;  // Clear target
+            command_cover(dev, packet::command::STOP);
         }
     }
 
@@ -1148,6 +1165,7 @@ bool DeviceRegistry::validate_group_(const NvsGroupConfig &config, std::string *
             return fail("Group cannot mix cover and light devices");
         }
 
+        if (!dev->has_command_route()) continue;
         size_t src_idx = 0;
         for (; src_idx < src_count; ++src_idx) {
             if (src_addrs[src_idx] == dev->config.src_address) break;
@@ -1179,21 +1197,7 @@ void DeviceRegistry::prune_device_from_groups_(uint32_t address) {
     for (auto &group : groups_) {
         if (!group.is_valid()) continue;
 
-        bool changed = false;
-        uint8_t write = 0;
-        for (uint8_t read = 0; read < group.member_count; ++read) {
-            if (group.device_ids[read] == address) {
-                changed = true;
-                continue;
-            }
-            group.device_ids[write++] = group.device_ids[read];
-        }
-        if (!changed) continue;
-
-        for (uint8_t i = write; i < group.member_count; ++i) {
-            group.device_ids[i] = 0;
-        }
-        group.member_count = write;
+        if (!prune_group_members(group, [address](uint32_t member) { return member == address; })) continue;
 
         if (group.member_count == 0) {
             char removed_id[NVS_GROUP_ID_MAX]{};

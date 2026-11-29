@@ -19,7 +19,7 @@ namespace esphome::elero {
 /// - Driver FSMs own hardware timeouts; waiting for queue capacity is not a retry
 ///
 /// Thread safety:
-/// - Core 1 owns the client. The radio task checks only its atomic attempt ID.
+/// - Core 1 owns the client. The radio task claims its attempt before transmission.
 /// - Callbacks are never called from ISR context
 /// - Re-entrancy: on_tx_complete() may call request_tx() for a new transmission
 class TxClient {
@@ -33,9 +33,22 @@ class TxClient {
   TxClient &operator=(TxClient &&) = delete;
 
   /// Begin, invalidate and deliver on Core 1. Clients must outlive queued work.
-  uint32_t begin_tx_attempt() { return ++this->tx_attempt_; }
-  void invalidate_tx_attempt() { ++this->tx_attempt_; }
-  bool is_current_tx_attempt(uint32_t attempt) const { return this->tx_attempt_.load() == attempt; }
+  // Core 1 advances the generation. The low bit records radio ownership.
+  uint32_t begin_tx_attempt() {
+    const uint32_t next = (tx_attempt_.load() & ~RADIO_OWNED) + 2;
+    tx_attempt_.store(next);
+    return next;
+  }
+  void invalidate_tx_attempt() { begin_tx_attempt(); }
+  bool is_current_tx_attempt(uint32_t attempt) const { return (tx_attempt_.load() & ~RADIO_OWNED) == attempt; }
+  bool claim_tx_attempt(uint32_t attempt) {
+    const uint32_t claimed = attempt | RADIO_OWNED;
+    return tx_attempt_.compare_exchange_strong(attempt, claimed);
+  }
+  bool expire_unstarted_tx_attempt() {
+    uint32_t attempt = tx_attempt_.load();
+    return !(attempt & RADIO_OWNED) && tx_attempt_.compare_exchange_strong(attempt, attempt + 2);
+  }
   /// Expiry for queued work, captured by the hub as request data at queue time
   /// (Core 1). The radio task enforces it without calling into the client.
   /// @return true when a deadline applies (not_after_ms is set)
@@ -60,6 +73,7 @@ class TxClient {
   TxClient() = default;
 
  private:
+  static constexpr uint32_t RADIO_OWNED = 1u;
   std::atomic<uint32_t> tx_attempt_{0};
 };
 

@@ -137,7 +137,7 @@ An explicit `links` list replaces the saved links for that blind. Include the se
 
 Removing the selected link clears the command route. The hub keeps the cover and its other links. Movement and polling require a selected route. Pair a new link or select a known route with `upsert_device`.
 
-If the hub reports `storage_error`, check `unsaved_receivers` in the pairing event. Each address identifies a cover whose change did not reach storage. Use `upsert_device` to save the correct links for those receivers. To clear a removed command route, set `src_address` to `0x000000` and `channel` to `0`. This edit sends no radio command.
+If the hub reports `storage_error`, check `unsaved_receivers` in the pairing event. Each address identifies a cover whose change did not reach storage. If all 48 device slots are occupied, training a new receiver can finish on the radio before the registry reports the error. The log identifies the receiver that needs a free slot. Use `upsert_device` to save the correct links for those receivers. To clear a removed command route, set `src_address` to `0x000000` and `channel` to `0`. This edit sends no radio command.
 
 ### Pair with a remote that already controls the motor
 

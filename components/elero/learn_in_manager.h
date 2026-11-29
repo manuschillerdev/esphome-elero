@@ -127,6 +127,8 @@ class LearnInManager : public TxClient {
     // A web request can start this session during the registry loop.
     const uint32_t now = get_time_provider().millis();
     if (now - session_start_ms_ >= session_timeout_ms_) {
+      // Expire queued work. A transmission already claimed by the radio owns its result.
+      if (!expire_unstarted_tx_attempt()) return;
       finish_(LearnInState::TIMED_OUT);
       ESP_LOGW("elero.learn_in", "Learn-in session timed out");
       return;

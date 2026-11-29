@@ -1010,7 +1010,24 @@ TEST_F(LearnInManagerTest, BusyUntilAcceptedPacketCompletes) {
   EXPECT_FALSE(manager_.start({0x17A753, 5, 1}));
 }
 
-TEST_F(LearnInManagerTest, TimeoutDiscardsInFlightStep) {
+TEST_F(LearnInManagerTest, FinalRemovalTransmissionKeepsItsResultAcrossDeadline) {
+  LearnInStartRequest request{.src_addr = 1, .channel = 3, .session_timeout_ms = 100,
+                              .mode = LearnInMode::REMOVE_LINK, .receiver = 2};
+  ASSERT_TRUE(manager_.start(request));
+  for (int i = 1; i < packet::program::PACKETS; ++i) {
+    manager_.loop(&hub_);
+    hub_.complete(true);
+    mock_time_.advance(packet::button::INTER_PACKET_MS);
+  }
+  manager_.loop(&hub_);
+  ASSERT_TRUE(manager_.claim_tx_attempt(hub_.attempt));
+  mock_time_.advance(100);
+  manager_.loop(&hub_);
+  hub_.complete(true);
+  EXPECT_EQ(manager_.state(), LearnInState::REMOVAL_SENT);
+}
+
+TEST_F(LearnInManagerTest, TimeoutDiscardsQueuedStep) {
   ASSERT_TRUE(manager_.start({0x17A753, 5, 1, 100}));
   manager_.loop(&hub_);
   mock_time_.advance(100);
