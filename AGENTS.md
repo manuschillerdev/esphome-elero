@@ -56,6 +56,40 @@ Detailed diagrams and data flows live in `docs/`:
 4. **Keep the state space flat.** Variant-based `Device` + `OutputAdapter` observer pattern keeps changes additive.
 5. **Strict unidirectional data flow.** Hardware → RF task (Core 0) → queues → main loop (Core 1) → registry → adapters.
 
+### Keep one owner for each fact and decision
+
+Apply this rule to design proposals and code changes. Before adding state or
+logic, trace the existing path. Name the component that owns the decision,
+the event that carries the fact, and the consumer that derives the result.
+
+- **Hub:** Own operation sequencing, timing, and completion. Keep only the
+  state needed to decide the next action.
+- **Radio transport and driver:** The transport coordinates sends and
+  receives. The driver operates the radio. The packet decoder interprets
+  the wire format once.
+- **Registry and state machines:** Own registered devices, device state
+  transitions, and publish decisions. Route ordinary device commands
+  through the registry.
+- **Adapters:** Translate requests into hub or registry operations. Format
+  existing events for their consumers. Keep device and operation policy
+  with their owners.
+- **MQTT and native API:** Expose registered devices through the existing
+  adapters. Use registry notifications for state changes.
+- **Web:** Keep the firmware web server stateless for live data. Forward
+  configuration, radio packets, and state changes. Let the client derive
+  its live views from those inputs.
+
+When a feature causes an event the system already handles, use the normal
+event path. Add a field, collection, callback, or state transition only if
+you can name the required behavior that existing state and events cannot
+provide.
+
+A feature may own its transmit sequencing, but reception is never
+feature-owned: received packets follow the normal decode and dispatch path
+regardless of what any feature is doing. Derived views must be a function
+of configuration and received events only, never of a feature's execution
+history.
+
 ### Two Operating Modes
 
 Devices always live in NVS. The modes differ only in how devices surface to Home Assistant.
