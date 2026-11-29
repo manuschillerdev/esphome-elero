@@ -131,14 +131,12 @@ reference generators. [REF for layout, HW for acceptance/timing]
 - After P3 the receiver **jogs** (repeated short up/down bursts). [HW]
 - The receiver does **not** broadcast movement status during jogs; direction is
   not observable over RF. [HW — zero status frames in all jog windows across 3 runs]
-- Working procedure: **alternate UP/DOWN confirms, ~1–1.5 s apart, roughly
-  2–3× each way**. Non-matching presses simply do not register; the blind
-  pauses briefly when one does. [REF procedure; HW: single DOWN+UP pair
+- The working confirm procedure: **alternate UP/DOWN confirms, ~1–1.5 s apart,
+  roughly 2–3× each way**. Non-matching presses simply do not register; the
+  blind pauses briefly when one does. [REF procedure; HW: single DOWN+UP pair
   insufficient (run 2), 3× alternating sufficed (run 3)]
-- The completion criterion that actually worked: **the new link answers a
-  command** (probe UP/STOP and watch for `0xCA` addressed to the new identity).
-  [HW] Matches the reference fallback: "if Stop works, the blind has been
-  trained successfully." [REF]
+- After both directions are confirmed, the hub probes the new link with STOP
+  (halts the jog; see §5). [HW]
 
 ## 4. The short phase-ack `0xD4` (new finding)
 
@@ -170,8 +168,12 @@ Observed in all pairing sessions, ~0.1–0.3 s after P1 completes: [HW]
   receiver model completes silently, or the completion requires conditions we
   did not meet. **[?]**
 - Consequence for implementations: do not gate success on the completion frame.
-  Treat "new link answers a probe command" as completion; treat the documented
-  `D4`/dest-`000000` as an optional confirmation when it does arrive.
+  `LearnInManager` therefore **probes** after both direction confirms: it sends
+  STOP from the new link and treats a `0xCA` status reply addressed to the
+  gateway identity (src = receiver, fwd = gateway; the receiver's reply channel
+  is its own and is not checked) as completion, then still sends the Pdone ack.
+  The documented `D4` completion is honored when it arrives (latched even
+  mid-step). [HW — verified 2026-11-29: probe → reply → `ack_sent` in ~15 s]
 
 ## 6. Link removal (`0x45` / `92 08`)
 

@@ -60,6 +60,7 @@ struct RfPacketInfo {
   uint8_t lqi;            ///< Link Quality Indicator (0-127)
   bool crc_ok;            ///< CRC status from CC1101 appended byte
   uint8_t hop;
+  bool encrypted_block{true};  ///< False for the short 0xD4 phase ack (no block on the wire)
   uint8_t payload[packet::COMMAND_BLOCK_SIZE];
   uint8_t trailing_length{0};  ///< In raw, immediately before the two radio status bytes.
   uint8_t raw_len;

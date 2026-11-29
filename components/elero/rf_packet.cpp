@@ -33,6 +33,7 @@ optional<RfPacketInfo> RfPacketInfo::decode(const uint8_t *buf, size_t buf_len) 
   pkt.lqi = r.lqi;
   pkt.crc_ok = (r.crc_ok != 0);
   pkt.hop = r.hop;
+  pkt.encrypted_block = r.encrypted_block;
   memcpy(pkt.payload, r.payload, sizeof(pkt.payload));
   pkt.trailing_length = r.trailing.length;
 

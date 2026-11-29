@@ -54,10 +54,15 @@ inline std::string build_rf_json(const RfPacketInfo &pkt) {
       root["fwd"] = hex_str(pkt.forward_address());
       root["encoded_bytes"] = format_rf_bytes({pkt.encoded_block(), packet::COMMAND_BLOCK_SIZE});
     }
-    root["prefix"] = format_rf_bytes(raw.subspan(prefix, packet::PREFIX_SIZE));
-    root["decoded_bytes"] = format_rf_bytes(pkt.payload);
-    root["trailing"] = format_rf_bytes(raw.subspan(
-        prefix + packet::PREFIX_SIZE + packet::COMMAND_BLOCK_SIZE, pkt.trailing_length));
+    // The short 0xD4 phase ack has no prefix or encrypted block on the wire;
+    // report only what the receiver actually sent.
+    const size_t tail_start = prefix +
+        (pkt.encrypted_block ? packet::PREFIX_SIZE + packet::COMMAND_BLOCK_SIZE : 0);
+    if (pkt.encrypted_block) {
+      root["prefix"] = format_rf_bytes(raw.subspan(prefix, packet::PREFIX_SIZE));
+      root["decoded_bytes"] = format_rf_bytes(pkt.payload);
+    }
+    root["trailing"] = format_rf_bytes(raw.subspan(tail_start, pkt.trailing_length));
   });
 }
 
