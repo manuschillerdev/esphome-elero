@@ -84,10 +84,15 @@ The codebase uses consistent naming across all layers:
 | Command | 0x6A | Controller/Remote → Blind | Targeted command with 3-byte destination address |
 | Command Alt | 0x69 | Controller/Remote → Blind | Alternate targeted command envelope |
 | Program selector | 0x70 | Remote → Blind | Single-channel programming/P envelope with one-byte selector |
+| Training step / confirm | 0x78 | Remote → Blind | Pairing P3, direction confirms (0x20/0x40), completion ack (prefix 08 01) |
+| Training P2 | 0xF8 | Remote → Blind | Pairing step 2, all-zero block (unencrypted on wire) |
+| Program response | 0xD4 | Blind → Remote | Programming phase ack / completion. Two forms: short phase ack (len 0x1A, no encrypted block, counter-invariant tail) and long completion form (3-byte dest 00 00 00) |
 | Status Response | 0xCA | Blind → Controller | Status with 3-byte address |
 | Status Response Alt | 0xC9 | Blind → Controller | Alternate status format |
 
-**Envelope rule:** classify packet shape explicitly. Selector envelopes (`0x44`, `0x45`, `0x70`) use one-byte destinations even though `0x70 > 0x60`. Address envelopes (`0x6A`, `0x69`, `0xCA`, `0xC9`) use 3-byte addresses. Do not rely on a blanket `type > 0x60` rule.
+**Envelope rule:** classify packet shape explicitly. Selector envelopes (`0x44`, `0x45`, `0x70`) use one-byte destinations even though `0x70 > 0x60`. Address envelopes (`0x6A`, `0x69`, `0xCA`, `0xC9`, `0xD4`) use 3-byte addresses. Do not rely on a blanket `type > 0x60` rule. Exception: the short 0xD4 phase ack (len 0x1A) has no room for the 8-byte block — parse header + destination list only (`ParseResult.encrypted_block == false`).
+
+**Learn-in/pairing protocol:** the full hardware-validated reference (standby via emulated remote, P1/P2/P3, confirms, completion, link removal, receiver behaviors) lives in `docs/PROTOCOL-LEARN-IN.md`. Key hardware findings: no address authentication, no counter replay protection (tested receiver), no jog-direction status broadcasts, completion D4 may never arrive — treat a successful probe on the new link as completion.
 
 ---
 

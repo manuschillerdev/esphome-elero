@@ -15,6 +15,8 @@ Node.js, pnpm, or a separate frontend download. Frontend contributors must rebui
 and commit `components/elero_web/elero_web_ui.h` alongside source changes;
 CI verifies that the generated header matches the source.
 
+The web UI can pair a gateway channel with a motor through an existing paired remote. See [Pair with a remote that already controls the motor](docs/CONFIGURATION.md#pair-with-a-remote-that-already-controls-the-motor) for the test procedure and the scope of channel removal.
+
 ## Frontend mock development
 
 In `components/elero_web/frontend/app`, run `mise exec node pnpm -- pnpm mock`
@@ -47,6 +49,8 @@ Pick a device config for your board:
 - [LilyGO T-Embed](docs/devices/lilygo-t-embed.md) -- onboard CC1101
 
 ### 2. Choose your output adapter
+
+A blind can have links to several remotes. Each link has its own transmitter address and channel. Select one link for gateway commands. Home Assistant shows one cover for that blind. [Control link configuration](docs/CONFIGURATION.md#save-more-than-one-remote-for-a-blind)
 
 Devices always live in NVS and are managed at runtime through the web UI. The adapter only decides how Home Assistant sees them:
 

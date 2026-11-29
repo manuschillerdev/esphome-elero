@@ -1,8 +1,15 @@
+import {LearnInMode} from './LearnInMode';
 import {LearnInState} from './LearnInState';
 /**
  * Thin snapshot of the backend learn-in session.
  */
 interface LearnInStateData {
+  'mode'?: LearnInMode;
+  'receiver_address'?: string;
+  /**
+   * Receivers whose link changes could not be saved.
+   */
+  'unsaved_receivers'?: string[];
   /**
    * Backend learn-in session state.
    */

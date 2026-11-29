@@ -17,6 +17,7 @@
 #include "esphome/core/preferences.h"
 #include <array>
 #include <concepts>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ class DeviceRegistry {
 
     /// Enable NVS persistence (MQTT/NVS modes). Must be called before setup.
     void set_nvs_enabled(bool en) { nvs_enabled_ = en; }
+    [[nodiscard]] bool can_save_devices() const { return nvs_enabled_ && device_index_complete_; }
     [[nodiscard]] bool is_nvs_enabled() const { return nvs_enabled_; }
 
     /// Set/get hub operating mode (for web UI mode reporting).
@@ -65,8 +67,18 @@ class DeviceRegistry {
 
     /// Add or update a device with NVS persistence.
     /// If address+type already exists, updates config.
-    /// Returns pointer to the device slot, or nullptr if no free slot.
-    Device *upsert(const NvsDeviceConfig &config);
+    /// An omitted link set keeps all known links. An explicit set replaces them.
+    Device *upsert(const NvsDeviceConfig &config, std::optional<ControlLinks> links = std::nullopt);
+    bool add_control_link(Device &cover, ControlLink link);
+    bool remove_control_link(Device &cover, ControlLink link);
+
+    /// A newly learned link is now live on this receiver: register it, or add
+    /// the link to the cover we already know. Selects the link as the command
+    /// route when the cover has none (e.g. after its last link was removed).
+    Device *record_learned_link(uint32_t receiver, ControlLink link, ControlLink trained_remote = {});
+
+    /// Remove the link from every cover. Collect any receiver addresses that failed to save.
+    bool forget_control_link(ControlLink link, std::vector<uint32_t> &unsaved);
 
     /// Remove a device by address and type. Returns true if found and removed.
     bool remove(uint32_t address, DeviceType type);
@@ -97,6 +109,7 @@ class DeviceRegistry {
 
     /// Dispatch a command byte to a cover device (open/close/stop + FSM + enqueue + poll).
     /// Returns queue admission, not confirmation from the receiver.
+    bool command_device(Device &device, uint8_t command);
     bool command_cover(Device &dev, uint8_t cmd_byte);
     bool command_cover_action(Device &dev, const char *action);
     /// Entity-bound route: resolve the current cover by ID and require it to be
@@ -198,16 +211,6 @@ class DeviceRegistry {
     static constexpr size_t max_devices() { return MAX_DEVICES; }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // PERSISTENCE
-    // ═════════════════════════════════════════════════════════════════════════
-
-    /// Persist a single device to NVS.
-    void persist(Device &dev, size_t slot_idx);
-
-    /// Persist a device (finds slot index automatically).
-    void persist(Device &dev);
-
-    // ═════════════════════════════════════════════════════════════════════════
     // HUB-LEVEL CONFIG (user-overridable hub display name)
     // ═════════════════════════════════════════════════════════════════════════
 
@@ -242,8 +245,7 @@ class DeviceRegistry {
     bool nvs_enabled_{false};
     HubMode mode_{HubMode::NATIVE};
 
-    // NVS preference handles (one per slot)
-    ESPPreferenceObject prefs_[MAX_DEVICES]{};
+    bool device_index_complete_{false};  ///< Set only after every persistent slot was read.
     ESPPreferenceObject group_prefs_[MAX_GROUPS]{};
     bool prefs_initialized_{false};
 

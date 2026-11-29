@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace esphome {
@@ -31,11 +32,11 @@ class ESPPreferenceObject {
 
 class ESPPreferences {
  public:
+  std::map<std::string, std::vector<uint8_t>> blobs;
+  bool fail_blob_save{false};
   template<typename T>
-  ESPPreferenceObject make_preference(uint32_t key) { return ESPPreferenceObject(records_[key]); }
+  ESPPreferenceObject make_preference(uint32_t key) { return ESPPreferenceObject(blobs[std::to_string(key)]); }
 
- private:
-  std::map<uint32_t, std::vector<uint8_t>> records_;
 };
 
 extern ESPPreferences *global_preferences;

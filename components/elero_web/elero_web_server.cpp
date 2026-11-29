@@ -1,6 +1,8 @@
 #include <cinttypes>
 #include "elero_web_server.h"
 #include "web_json.h"
+#include "control_links_json.h"
+#include "learn_in_request.h"
 #include "rf_json.h"
 #include "elero_web_ui.h"
 #include "../elero/elero_packet.h"
@@ -68,21 +70,6 @@ static void stream_index_body(struct mg_connection *c) {
     c->is_resp = 0;
     c->is_draining = 1;
   }
-}
-
-static uint32_t derive_default_virtual_remote_address() {
-#ifdef USE_ESP32
-  uint8_t mac[6] = {0};
-  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-    return 0x000001;
-  }
-  uint32_t addr = (static_cast<uint32_t>(mac[3]) << 16) |
-                  (static_cast<uint32_t>(mac[4]) << 8) |
-                  static_cast<uint32_t>(mac[5]);
-  return addr != 0 ? addr : 0x000001;
-#else
-  return 0x000001;
-#endif
 }
 
 /// Parse hex string ("0xNN" or decimal) to uint8_t, returning default if missing/null
@@ -445,7 +432,7 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
         return true;
       }
 
-      if (!this->dispatch_device_command_(*dev, cmd_byte)) {
+      if (!registry->command_device(*dev, cmd_byte)) {
         this->ws_send(c, "error", "{\"msg\":\"Command queue full\"}");
       }
       return true;
@@ -479,28 +466,17 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
         return false;
       }
 
-      // Route through registry for known devices (non-blocking, coordinated TX)
-      auto *registry = this->parent_->get_registry();
-      if (registry != nullptr) {
-        Device *dev = registry->find(dst_addr);
-        if (dev != nullptr) {
-          if (!this->dispatch_device_command_(*dev, raw_command)) {
-            this->ws_send(c, "error", "{\"msg\":\"Command queue full\"}");
-          }
-          return true;
-        }
-      }
-
-      // Unknown address → raw TX (blocking, debug only)
       uint8_t payload_1 = parse_hex_or(root, "payload_1", packet::defaults::PAYLOAD_1);
       uint8_t payload_2 = parse_hex_or(root, "payload_2", packet::default_payload_2(msg_type));
       uint8_t type2_val = parse_hex_or(root, "type2", packet::defaults::TYPE2);
       uint8_t hop = parse_hex_or(root, "hop", packet::defaults::HOP);
 
-      bool success = this->parent_->send_raw_command(
-          dst_addr, src_addr, channel, raw_command,
-          payload_1, payload_2, msg_type, type2_val, hop);
-      ESP_LOGI(TAG, "Raw TX to 0x%06" PRIx32 " cmd=0x%02x: %s", dst_addr, raw_command, success ? "OK" : "FAIL");
+      // The hub owns routing: saved devices go through the registry; unknown
+      // addresses take the raw bench path. Pairing probes use LearnInManager.
+      bool success = this->parent_->dispatch_command(dst_addr, src_addr, channel, raw_command,
+                                                     payload_1, payload_2, msg_type, type2_val, hop);
+      ESP_LOGI(TAG, "Command to 0x%06" PRIx32 " cmd=0x%02x: %s", dst_addr, raw_command, success ? "OK" : "FAIL");
+      if (!success) this->ws_send(c, "error", "{\"msg\":\"Command rejected or queue full\"}");
       return true;
     }
 
@@ -538,18 +514,18 @@ void EleroWebServer::ws_broadcast(const char *event, const std::string &data) {
 std::string EleroWebServer::build_config_json() {
   return build_web_json([this](JsonObject root) {
     auto *registry = this->parent_->get_registry();
-    bool has_nvs = registry != nullptr && registry->is_nvs_enabled();
+    bool can_edit = registry != nullptr && registry->can_save_devices();
 
     // hub — gateway identity and operating mode
     JsonObject hub = root["hub"].to<JsonObject>();
     hub["device"] = App.get_name();
     hub["version"] = this->parent_->get_version();
     hub["mode"] = registry ? hub_mode_str(registry->hub_mode()) : "native";
-    hub["crud"] = has_nvs;
+    hub["crud"] = can_edit;
     // Assign std::string by value — ArduinoJson copies, so we don't depend on
     // the registry's std::string outliving the document.
     hub["name"] = registry ? registry->hub_display_name() : App.get_name();
-    hub["default_src_address"] = hex_str(derive_default_virtual_remote_address());
+    hub["default_src_address"] = hex_str(this->parent_->default_remote_address());
 
     // radio — RF hardware configuration and capabilities
     auto *drv = this->parent_->get_driver();
@@ -577,6 +553,9 @@ std::string EleroWebServer::build_config_json() {
         obj["name"] = dev.config.name;
         obj["channel"] = dev.config.channel;
         obj["remote"] = hex_str(dev.config.src_address);
+        write_control_links(obj, dev);
+        if (dev.has_command_route()) remote_addrs.insert(dev.config.src_address);
+        dev.for_each_control_link([&](ControlLink link) { remote_addrs.insert(link.transmitter()); });
         obj["open_ms"] = dev.config.open_duration_ms;
         obj["close_ms"] = dev.config.close_duration_ms;
         obj["supports_tilt"] = dev.config.supports_tilt != 0;
@@ -584,7 +563,6 @@ std::string EleroWebServer::build_config_json() {
         obj["enabled"] = dev.config.is_enabled();
         obj["updated_at"] = dev.config.updated_at;
         snap.to_json(obj);
-        remote_addrs.insert(dev.config.src_address);
       });
 
       registry->for_each_active(DeviceType::LIGHT, [&](const Device &dev) {
@@ -648,6 +626,7 @@ std::string EleroWebServer::build_device_upserted_json_(const Device &dev) {
       root["remote"] = hex_str(dev.config.src_address);
     }
     if (dev.config.is_cover()) {
+      write_control_links(root, dev);
       root["open_ms"] = dev.config.open_duration_ms;
       root["close_ms"] = dev.config.close_duration_ms;
       root["supports_tilt"] = dev.config.supports_tilt != 0;
@@ -685,9 +664,23 @@ std::string EleroWebServer::build_learn_in_state_json_() const {
     root["state"] = learn_in_state_str(this->parent_->learn_in_state());
     root["active"] = this->parent_->is_learn_in_active();
     root["busy"] = learn_in.is_busy();
+    if (learn_in.receiver() != 0) root["receiver_address"] = hex_str(learn_in.receiver());
+    if (learn_in.mode() != LearnInMode::POWER_CYCLE) {
+      switch (learn_in.mode()) {
+        case LearnInMode::OPEN_STANDBY: root["mode"] = "open_standby"; break;
+        case LearnInMode::TRAIN: root["mode"] = "train"; break;
+        case LearnInMode::REMOVE_LINK: root["mode"] = "remove_link"; break;
+        case LearnInMode::AUTO_PAIR: root["mode"] = "auto_pair"; break;
+        default: break;
+      }
+    }
     if (learn_in.src_addr() != 0) {
       root["src_address"] = hex_str(learn_in.src_addr());
       root["channel"] = learn_in.channel();
+    }
+    if (!learn_in.unsaved_receivers().empty()) {
+      auto list = root["unsaved_receivers"].to<JsonArray>();
+      for (uint32_t receiver : learn_in.unsaved_receivers()) list.add(hex_str(receiver));
     }
   });
 }
@@ -696,20 +689,8 @@ std::string EleroWebServer::build_learn_in_state_json_() const {
 // Device Config Parser (shared by save/update)
 // ═══════════════════════════════════════════════════════════════════════════════
 
-bool EleroWebServer::dispatch_device_command_(Device &dev, uint8_t cmd_byte) {
-  auto *registry = this->parent_->get_registry();
-  if (registry == nullptr) {
-    ESP_LOGW(TAG, "No registry for command dispatch");
-    return false;
-  }
-
-  if (dev.is_cover()) return registry->command_cover(dev, cmd_byte);
-  if (dev.is_light()) return registry->command_light(dev, cmd_byte);
-  return dev.sender.enqueue(cmd_byte);
-}
-
 bool EleroWebServer::parse_device_config_(JsonObject root, NvsDeviceConfig &config, std::string &error,
-                                        bool preserve_commands) {
+                                        bool partial_edit) {
   if (!parse_device_type(root["device_type"] | "", config.type)) {
     error = "Invalid device_type";
     return false;
@@ -721,18 +702,13 @@ bool EleroWebServer::parse_device_config_(JsonObject root, NvsDeviceConfig &conf
     return false;
   }
   config.dst_address = dst_addr;
-  if (preserve_commands && config.is_cover() && this->parent_ != nullptr) {
+  if (partial_edit && this->parent_ != nullptr) {
     auto *registry = this->parent_->get_registry();
-    const auto *existing = registry != nullptr ? registry->find(dst_addr, DeviceType::COVER) : nullptr;
+    const auto *existing = registry != nullptr ? registry->find(dst_addr, config.type) : nullptr;
     if (existing != nullptr) {
-      config.set_step_mode(existing->config.is_step_mode());
-      config.set_step_tilt(existing->config.is_step_tilt());
-      config.supports_tilt = existing->config.supports_tilt;
-      config.command_up = existing->config.configured_command(packet::command::UP);
-      config.command_down = existing->config.configured_command(packet::command::DOWN);
-      config.command_stop = existing->config.configured_command(packet::command::STOP);
-      config.command_check = existing->config.configured_command(packet::command::CHECK);
-      config.command_tilt = existing->config.configured_command(packet::command::TILT);
+      // Partial edit: start from the stored configuration. Only keys present
+      // in the request change anything (route, travel times, name, flags).
+      config = existing->config;
     }
   }
 
@@ -741,18 +717,24 @@ bool EleroWebServer::parse_device_config_(JsonObject root, NvsDeviceConfig &conf
     config.set_name(name);
   }
 
-  // Enabled flag (defaults to true if not specified)
-  config.set_enabled(root["enabled"] | true);
+  // Enabled flag (fresh configs default to enabled; edits keep the stored value)
+  if (!root["enabled"].isNull()) config.set_enabled(root["enabled"] | true);
 
   // RF params (covers and lights only)
   if (!config.is_remote()) {
-    config.src_address = parse_hex32(root, "src_address");
-    if (root["channel"]) config.channel = root["channel"].as<uint8_t>();
-    config.hop = parse_hex_or(root, "hop", packet::defaults::HOP);
-    config.payload_1 = parse_hex_or(root, "payload_1", packet::defaults::PAYLOAD_1);
-    config.payload_2 = parse_hex_or(root, "payload_2", packet::defaults::PAYLOAD_2);
-    config.type_byte = parse_hex_or(root, "msg_type", packet::msg_type::COMMAND);
-    config.type2 = parse_hex_or(root, "type2", packet::defaults::TYPE2);
+    if (!root["src_address"].isUnbound()) config.src_address = parse_hex32(root, "src_address");
+    if (!root["channel"].isUnbound()) {
+      if (!root["channel"].is<uint8_t>()) {
+        error = "Invalid command channel";
+        return false;
+      }
+      config.channel = root["channel"].as<uint8_t>();
+    }
+    if (!root["hop"].isNull()) config.hop = parse_hex_or(root, "hop", packet::defaults::HOP);
+    if (!root["payload_1"].isNull()) config.payload_1 = parse_hex_or(root, "payload_1", packet::defaults::PAYLOAD_1);
+    if (!root["payload_2"].isNull()) config.payload_2 = parse_hex_or(root, "payload_2", packet::defaults::PAYLOAD_2);
+    if (!root["msg_type"].isNull()) config.type_byte = parse_hex_or(root, "msg_type", packet::msg_type::COMMAND);
+    if (!root["type2"].isNull()) config.type2 = parse_hex_or(root, "type2", packet::defaults::TYPE2);
 
     // Timing
     if (root["open_duration_ms"].is<uint32_t>()) config.open_duration_ms = root["open_duration_ms"].as<uint32_t>();
@@ -784,14 +766,18 @@ bool EleroWebServer::parse_device_config_(JsonObject root, NvsDeviceConfig &conf
         config.set_step_tilt(strcmp(mode, "step") == 0);
       }
       config.supports_tilt = (root["supports_tilt"] | (config.supports_tilt != 0)) ? 1 : 0;
-      struct CommandField { const char *key; uint8_t *value; };
+      if (root["ha_device_class"].is<uint8_t>()) config.ha_device_class = root["ha_device_class"];
+      struct CommandField { const char *key; uint8_t *value; uint8_t standard; };
       const CommandField commands[] = {
-          {"command_up", &config.command_up}, {"command_down", &config.command_down},
-          {"command_stop", &config.command_stop}, {"command_check", &config.command_check},
-          {"command_tilt", &config.command_tilt},
+          {"command_up", &config.command_up, packet::command::UP}, {"command_down", &config.command_down, packet::command::DOWN},
+          {"command_stop", &config.command_stop, packet::command::STOP}, {"command_check", &config.command_check, packet::command::CHECK},
+          {"command_tilt", &config.command_tilt, packet::command::TILT},
       };
       for (const auto &field : commands) {
-        if (root[field.key].isNull()) continue;
+        if (root[field.key].isNull()) {
+          *field.value = config.configured_command(field.standard);
+          continue;
+        }
         unsigned long value;
         if (root[field.key].is<const char *>()) {
           const char *text = root[field.key].as<const char *>();
@@ -891,13 +877,14 @@ void EleroWebServer::handle_upsert_device_(struct mg_connection *c, JsonObject r
 
   NvsDeviceConfig config{};
   std::string error;
-  if (!parse_device_config_(root, config, error, true)) {
+  std::optional<ControlLinks> links;
+  if (!parse_device_config_(root, config, error, true) || !read_control_links(root, config, links, error)) {
     this->ws_send(c, "error", build_web_json([&](JsonObject r) { r["msg"] = error; }));
     return;
   }
 
-  if (registry->upsert(config) == nullptr) {
-    this->ws_send(c, "error", "{\"msg\":\"Failed to upsert device\"}");
+  if (registry->upsert(config, std::move(links)) == nullptr) {
+    this->ws_send(c, "error", "{\"msg\":\"Invalid link set, storage failure or no free device slot\"}");
   }
 }
 
@@ -1001,7 +988,7 @@ void EleroWebServer::handle_group_command_(struct mg_connection *c, JsonObject r
 // Bump in lockstep with the `snapshot_version` const in
 // frontend/app/asyncapi.yaml (`ConfigSnapshot.snapshot_version`).
 // A drift makes every import fail with "Unsupported snapshot_version".
-constexpr uint8_t SNAPSHOT_VERSION = 2;
+constexpr uint8_t SNAPSHOT_VERSION = 3;
 
 void EleroWebServer::build_cover_commands_(const NvsDeviceConfig &cfg, JsonObject out) {
   out["movement_mode"] = cfg.is_step_mode() ? "step" : "standard";
@@ -1013,7 +1000,8 @@ void EleroWebServer::build_cover_commands_(const NvsDeviceConfig &cfg, JsonObjec
   out["command_tilt"] = hex_str8(cfg.configured_command(packet::command::TILT));
 }
 
-void EleroWebServer::build_device_snapshot_(const NvsDeviceConfig &cfg, JsonObject out) {
+void EleroWebServer::build_device_snapshot_(const Device &dev, JsonObject out) {
+  const auto &cfg = dev.config;
   out["device_type"] = device_type_str(cfg.type);
   out["dst_address"] = hex_str(cfg.dst_address);
   out["name"] = cfg.name;
@@ -1029,6 +1017,7 @@ void EleroWebServer::build_device_snapshot_(const NvsDeviceConfig &cfg, JsonObje
     out["type2"] = hex_str8(cfg.type2);
   }
   if (cfg.is_cover()) {
+    write_control_links(out, dev);
     out["open_duration_ms"] = cfg.open_duration_ms;
     out["close_duration_ms"] = cfg.close_duration_ms;
     out["supports_tilt"] = cfg.supports_tilt != 0;
@@ -1070,7 +1059,7 @@ std::string EleroWebServer::build_config_snapshot_json_() {
         // Skip auto-discovered remotes that haven't been persisted yet.
         if (dev.config.updated_at == 0) return;
         JsonObject obj = devices.add<JsonObject>();
-        this->build_device_snapshot_(dev.config, obj);
+        this->build_device_snapshot_(dev, obj);
       });
       registry->for_each_group([&](const NvsGroupConfig &group) {
         JsonObject obj = groups.add<JsonObject>();
@@ -1086,6 +1075,11 @@ std::string EleroWebServer::build_config_snapshot_json_() {
 }
 
 void EleroWebServer::handle_export_config_(struct mg_connection *c, JsonObject /*root*/) {
+  auto *registry = this->parent_->get_registry();
+  if (registry != nullptr && registry->is_nvs_enabled() && !registry->can_save_devices()) {
+    this->ws_send(c, "error", "{\"msg\":\"Device storage is incomplete. Cannot export a full backup.\"}");
+    return;
+  }
   std::string snapshot = this->build_config_snapshot_json_();
   this->ws_send(c, "config_snapshot", snapshot);
   ESP_LOGI(TAG, "Sent config snapshot (%zu bytes)", snapshot.size());
@@ -1098,6 +1092,10 @@ void EleroWebServer::handle_import_config_(struct mg_connection *c, JsonObject r
     return;
   }
 
+  if (!registry->can_save_devices()) {
+    this->ws_send(c, "error", "{\"msg\":\"Device storage is incomplete. Cannot import a backup.\"}");
+    return;
+  }
   if (!root["snapshot"].is<JsonObject>()) {
     this->ws_send(c, "error", "{\"msg\":\"Missing 'snapshot' object\"}");
     return;
@@ -1159,15 +1157,16 @@ void EleroWebServer::handle_import_config_(struct mg_connection *c, JsonObject r
       JsonObject obj = v.as<JsonObject>();
       NvsDeviceConfig cfg{};
       std::string error;
-      if (!this->parse_device_config_(obj, cfg, error)) {
+      std::optional<ControlLinks> links;
+      if (!this->parse_device_config_(obj, cfg, error) || !read_control_links(obj, cfg, links, error)) {
         append_error(idx, error);
         ++skipped;
         continue;
       }
 
       bool was_existing = (registry->find(cfg.dst_address, cfg.type) != nullptr);
-      if (registry->upsert(cfg) == nullptr) {
-        append_error(idx, "No free slot");
+      if (registry->upsert(cfg, snapshot_control_links(cfg, std::move(links))) == nullptr) {
+        append_error(idx, "Invalid link set, storage failure or no free device slot");
         ++skipped;
         continue;
       }
@@ -1248,11 +1247,16 @@ void EleroWebServer::handle_learn_in_start_(struct mg_connection *c, JsonObject 
   LearnInStartRequest request{};
   request.src_addr = parse_hex32(root, "src_address");
   if (request.src_addr == 0) {
-    request.src_addr = derive_default_virtual_remote_address();
+    request.src_addr = this->parent_->default_remote_address();
   }
   request.channel = root["channel"] | 0;
   request.packets = parse_hex_or(root, "packets", packet::program::PACKETS);
   request.session_timeout_ms = root["session_timeout_ms"] | 300000;
+
+  if (const char *error = parse_training_request(root, request)) {
+    this->ws_send(c, "error", build_web_json([&](JsonObject reply) { reply["msg"] = error; }));
+    return;
+  }
 
   if (!this->parent_->start_learn_in(request)) {
     this->ws_send(c, "error", "{\"msg\":\"Failed to start learn-in\"}");

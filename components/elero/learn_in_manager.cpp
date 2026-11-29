@@ -8,6 +8,22 @@ static const char *const TAG = "elero.learn_in";
 
 const char *learn_in_state_str(LearnInState state) {
   switch (state) {
+    case LearnInState::WAIT_STANDBY: return "wait_standby";
+    case LearnInState::OPENING_STANDBY: return "opening_standby";
+    case LearnInState::STANDBY_SENT: return "standby_sent";
+    case LearnInState::TRAIN_P1: return "train_p1";
+    case LearnInState::TRAIN_P2: return "train_p2";
+    case LearnInState::TRAIN_P3: return "train_p3";
+    case LearnInState::WATCH_MOVEMENT: return "watch_movement";
+    case LearnInState::PROBING: return "probing";
+    case LearnInState::VERIFYING: return "verifying";
+    case LearnInState::TRAIN_UP: return "train_up";
+    case LearnInState::TRAIN_DOWN: return "train_down";
+    case LearnInState::ACKNOWLEDGING: return "acknowledging";
+    case LearnInState::ACK_SENT: return "ack_sent";
+    case LearnInState::REMOVING_LINK: return "removing_link";
+    case LearnInState::STORAGE_ERROR: return "storage_error";
+    case LearnInState::REMOVAL_SENT: return "removal_sent";
     case LearnInState::IDLE:
       return "idle";
     case LearnInState::PROGRAMMING:
@@ -38,7 +54,8 @@ LearnInState LearnInManager::state() const {
 }
 
 bool LearnInManager::is_active() const {
-  return is_busy() || state() == LearnInState::WAIT_UP || state() == LearnInState::WAIT_DOWN;
+  return is_busy() || state() == LearnInState::WAIT_STANDBY || state() == LearnInState::WATCH_MOVEMENT || state() == LearnInState::WAIT_UP ||
+         state() == LearnInState::WAIT_DOWN || state() == LearnInState::VERIFYING;
 }
 
 bool LearnInManager::start(const LearnInStartRequest &request) {
@@ -46,30 +63,72 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
     ESP_LOGW(TAG, "Cannot start learn-in while state=%s", learn_in_state_str(state()));
     return false;
   }
-  if (request.src_addr == 0) {
-    ESP_LOGW(TAG, "Learn-in start rejected: src_addr missing");
+  if (request.session_timeout_ms == 0 || request.session_timeout_ms > INT32_MAX) return false;
+  if (request.src_addr == 0 || request.src_addr > 0xffffff || request.receiver > 0xffffff) {
+    ESP_LOGW(TAG, "Learn-in start rejected: invalid address");
     return false;
   }
   if (request.channel == 0) {
     ESP_LOGW(TAG, "Learn-in start rejected: channel missing");
     return false;
   }
-  if (request.packets == 0) {
+  if (request.mode == LearnInMode::POWER_CYCLE && request.packets == 0) {
     ESP_LOGW(TAG, "Learn-in start rejected: packets must be > 0");
     return false;
   }
 
+  if (request.mode != LearnInMode::POWER_CYCLE &&
+      request.receiver == 0) return false;
+  if (request.mode == LearnInMode::AUTO_PAIR &&
+      (request.remote_addr == 0 || request.remote_addr > 0xffffff || request.remote_addr == request.src_addr ||
+       request.remote_channel == 0)) {
+    ESP_LOGW(TAG, "Auto-pair start rejected: trained transmitter address/channel invalid");
+    return false;
+  }
+
+  command_ = {};
+  mode_ = request.mode;
+  confirmed_directions_ = 0;
+  completion_received_ = false;
+  unsaved_receivers_.clear();
+  trained_remote_ = mode_ == LearnInMode::AUTO_PAIR ? ControlLink::from(request.remote_addr, request.remote_channel)
+                                                    : ControlLink{};
+  command_.dst_addr = request.receiver;
   command_.counter = 1;
   command_.src_addr = request.src_addr;
   command_.channel = request.channel;
-  packets_per_step_ = request.packets;
+  pairing_link_ = ControlLink::from(request.src_addr, request.channel);
+  packets_per_step_ = mode_ == LearnInMode::POWER_CYCLE ? request.packets : packet::program::PACKETS;
   session_start_ms_ = get_time_provider().millis();
   session_timeout_ms_ = request.session_timeout_ms;
-  begin_step_(packet::command::PROGRAM, LearnInState::PROGRAMMING, LearnInState::WAIT_UP);
+  session_deadline_ms_.store(session_start_ms_ + session_timeout_ms_, std::memory_order_relaxed);
+  deadline_armed_.store(true, std::memory_order_relaxed);
+  switch (mode_) {
+    case LearnInMode::POWER_CYCLE:
+      command_.payload[1] = packet::button::SINGLE_PAYLOAD_2;
+      begin_step_(packet::command::PROGRAM, LearnInState::PROGRAMMING, LearnInState::WAIT_UP);
+      break;
+    case LearnInMode::OPEN_STANDBY: begin_training_step_(LearnInState::OPENING_STANDBY); break;
+    case LearnInMode::AUTO_PAIR:
+      // Open standby with the trained transmitter's identity, then swap back
+      // to the gateway identity after the receiver answers standby.
+      command_.src_addr = request.remote_addr;
+      command_.channel = request.remote_channel;
+      next_training_counter_ = request.remote_counter == 0 ? 1 : request.remote_counter;
+      begin_training_step_(LearnInState::OPENING_STANDBY);
+      break;
+    case LearnInMode::TRAIN: begin_training_step_(LearnInState::TRAIN_P1); break;
+    case LearnInMode::REMOVE_LINK: begin_training_step_(LearnInState::REMOVING_LINK); break;
+  }
   return true;
 }
 
 bool LearnInManager::confirm_up() {
+  if (state() == LearnInState::WATCH_MOVEMENT ||
+      state() == LearnInState::VERIFYING) {
+    begin_training_step_(LearnInState::TRAIN_UP);
+    return true;
+  }
   if (state() != LearnInState::WAIT_UP) {
     ESP_LOGW(TAG, "confirm_up rejected in state=%s", learn_in_state_str(state()));
     return false;
@@ -79,6 +138,11 @@ bool LearnInManager::confirm_up() {
 }
 
 bool LearnInManager::confirm_down() {
+  if (state() == LearnInState::WATCH_MOVEMENT ||
+      state() == LearnInState::VERIFYING) {
+    begin_training_step_(LearnInState::TRAIN_DOWN);
+    return true;
+  }
   if (state() != LearnInState::WAIT_DOWN) {
     ESP_LOGW(TAG, "confirm_down rejected in state=%s", learn_in_state_str(state()));
     return false;
@@ -103,8 +167,107 @@ void LearnInManager::begin_step_(uint8_t command, LearnInState phase, LearnInSta
            learn_in_state_str(phase), command, command_.src_addr, command_.channel);
 }
 
+void LearnInManager::begin_training_step_(LearnInState phase, uint32_t delay_ms) {
+  using enum LearnInState;
+  std::fill(std::begin(command_.payload), std::end(command_.payload), 0);
+  command_.counter = next_training_counter_;
+  next_training_counter_ = next_training_counter_ >= packet::limits::COUNTER_MAX ? 1 : next_training_counter_ + 1;
+  command_.type = 0x78;
+  command_.type2 = 0x10;
+  command_.hop = 0;
+  command_.payload[1] = 1;
+  command_.programming_layout = ProgrammingLayout::TRAINING;
+  LearnInState next = WATCH_MOVEMENT;
+  switch (phase) {
+    case OPENING_STANDBY:
+      command_.type = packet::msg_type::COMMAND;
+      command_.hop = 5;
+      command_.payload[1] = 4;
+      command_.payload[4] = 0xe1;
+      next = mode_ == LearnInMode::AUTO_PAIR ? WAIT_STANDBY : STANDBY_SENT;
+      break;
+    case TRAIN_P1:
+      command_.type = packet::msg_type::PROGRAM;
+      command_.programming_layout = ProgrammingLayout::PADDED_SELECTOR;
+      command_.payload[1] = 3;
+      command_.payload[4] = 0x80;
+      command_.payload[7] = packet::program::TRAINING_MARKER;
+      next = TRAIN_P2;
+      break;
+    case TRAIN_P2:
+      command_.type = 0xf8;
+      command_.programming_layout = ProgrammingLayout::ZERO_BLOCK;
+      command_.payload[1] = 0;
+      next = TRAIN_P3;
+      break;
+    case TRAIN_P3:
+      command_.payload[0] = 4;
+      command_.payload[7] = packet::program::TRAINING_MARKER;
+      break;
+    case TRAIN_UP: command_.payload[4] = packet::command::UP; break;
+    case TRAIN_DOWN: command_.payload[4] = packet::command::DOWN; break;
+    case ACKNOWLEDGING:
+      command_.payload[0] = 8;
+      next = ACK_SENT;
+      break;
+    case REMOVING_LINK:
+      command_.type = packet::msg_type::BUTTON_GROUP;
+      command_.payload[4] = 0x92;
+      command_.payload[5] = 8;
+      next = REMOVAL_SENT;
+      break;
+    default: return;
+  }
+  state_ = Sending{phase, next, get_time_provider().millis() + delay_ms};
+}
+
+void LearnInManager::on_receiver_frame(const RfPacketInfo &pkt) {
+  if (pkt.raw_only || !pkt.crc_ok || pkt.timestamp_ms - session_start_ms_ >= session_timeout_ms_) return;
+  const auto phase = state();
+  if (mode_ == LearnInMode::AUTO_PAIR && packet::is_status_packet(pkt.type)) {
+    const auto *step = std::get_if<Sending>(&state_);
+    const bool sent_standby = phase == LearnInState::WAIT_STANDBY ||
+        (phase == LearnInState::OPENING_STANDBY && step->sent_packets != 0);
+    if (sent_standby && pkt.state == packet::state::STOPPED && pkt.src == receiver() &&
+        pkt.num_address_dests == 1 && pkt.dst == trained_remote_.transmitter()) {
+      invalidate_tx_attempt();  // Ignore a pending repeat under the handheld identity.
+      command_.src_addr = src_addr();
+      command_.channel = channel();
+      begin_training_step_(LearnInState::TRAIN_P1);
+    }
+    return;
+  }
+  if (pkt.type != packet::msg_type::PROGRAM_RESPONSE || !pkt.encrypted_block ||
+      (mode_ != LearnInMode::TRAIN && mode_ != LearnInMode::AUTO_PAIR)) return;
+  const bool direction = phase == LearnInState::TRAIN_UP || phase == LearnInState::TRAIN_DOWN;
+  const bool from_receiver = pkt.src == receiver();
+  // A full completion 0xD4 is accepted while watching, during a direction step, or
+  // while probing (latched until the step finishes).
+  if (!direction && phase != LearnInState::VERIFYING && phase != LearnInState::PROBING &&
+      phase != LearnInState::WATCH_MOVEMENT) {
+    if (from_receiver)
+      ESP_LOGI(TAG, "Programming ack from receiver state=%s len=%u", learn_in_state_str(phase),
+               static_cast<unsigned>(pkt.raw_len));
+    return;
+  }
+  if (confirmed_directions_ != 3 || pkt.channel != channel() ||
+      pkt.src != receiver() || pkt.forward_address() != src_addr() || pkt.num_address_dests != 1 ||
+      pkt.dst_addrs[0] != 0) {
+    if (from_receiver)
+      ESP_LOGD(TAG, "D4 not a completion: dirs=%u len=%u ch=%u fwd=0x%06" PRIx32 " dests=%u dst=0x%06" PRIx32,
+               confirmed_directions_, static_cast<unsigned>(pkt.raw_len), pkt.channel,
+               pkt.forward_address(), pkt.num_address_dests, pkt.dst_addrs[0]);
+    return;
+  }
+
+  completion_received_ = true;
+  if (!direction && phase != LearnInState::PROBING) begin_training_step_(LearnInState::ACKNOWLEDGING);
+}
+
 void LearnInManager::cancel() {
-  if (state() == LearnInState::IDLE) return;
+  // Only active sessions can be cancelled; a terminal result (ack_sent,
+  // removal_sent, ...) is a record of what was transmitted and must survive.
+  if (!is_active()) return;
   finish_(LearnInState::CANCELLED);
   ESP_LOGI(TAG, "Learn-in session cancelled");
 }
@@ -112,6 +275,32 @@ void LearnInManager::cancel() {
 void LearnInManager::finish_(LearnInState state) {
   invalidate_tx_attempt();
   state_ = state;
+  // Keep the deadline armed across intermediate wait states so the radio task
+  // still vetoes queued work after it; only terminal states disarm.
+  if (!is_active()) deadline_armed_.store(false, std::memory_order_relaxed);
+  if (state == LearnInState::ACK_SENT && (!on_paired_ || !on_paired_(receiver(), pairing_link_, trained_remote_))) {
+    unsaved_receivers_.push_back(receiver());
+    state_ = LearnInState::STORAGE_ERROR;
+  }
+  if (state == LearnInState::REMOVAL_SENT &&
+      (!on_removal_sent_ || !on_removal_sent_(pairing_link_, unsaved_receivers_))) {
+    state_ = LearnInState::STORAGE_ERROR;
+  }
+}
+
+void LearnInManager::begin_probe_() {
+  std::fill(std::begin(command_.payload), std::end(command_.payload), 0);
+  command_.counter = next_training_counter_;
+  next_training_counter_ = next_training_counter_ >= packet::limits::COUNTER_MAX ? 1 : next_training_counter_ + 1;
+  // Same frame shape as a normal targeted gateway command (bench-proven).
+  command_.type = packet::msg_type::COMMAND;
+  command_.type2 = packet::defaults::TYPE2;
+  command_.hop = packet::defaults::HOP;
+  command_.payload[1] = packet::defaults::PAYLOAD_2;
+  command_.payload[4] = packet::command::STOP;
+  command_.programming_layout = ProgrammingLayout::STANDARD;
+  state_ = Sending{LearnInState::PROBING, LearnInState::VERIFYING, get_time_provider().millis()};
+  ESP_LOGI(TAG, "Probing new link with STOP src=0x%06" PRIx32 " ch=%u", command_.src_addr, command_.channel);
 }
 
 bool LearnInManager::time_reached_(uint32_t now, uint32_t deadline) {
@@ -125,19 +314,36 @@ void LearnInManager::on_tx_complete(bool success) {
   const uint32_t now = get_time_provider().millis();
   if (success) {
     step->retries = 0;
+    if (step->phase == LearnInState::TRAIN_UP) confirmed_directions_ |= 1;
+    if (step->phase == LearnInState::TRAIN_DOWN) confirmed_directions_ |= 2;
     if (++step->sent_packets < packets_per_step_) {
       step->next_attempt_ms = now + packet::button::INTER_PACKET_MS;
       return;
     }
 
-    command_.counter = command_.counter >= packet::limits::COUNTER_MAX ? 1 : command_.counter + 1;
-    finish_(step->on_success);
+    if (mode_ == LearnInMode::POWER_CYCLE)
+      command_.counter = command_.counter >= packet::limits::COUNTER_MAX ? 1 : command_.counter + 1;
+    const auto next = step->on_success;
+    if (next == LearnInState::TRAIN_P2) begin_training_step_(next, 2100);
+    else if (next == LearnInState::TRAIN_P3) begin_training_step_(next, 500);
+    else if (completion_received_ && (next == LearnInState::WATCH_MOVEMENT || next == LearnInState::VERIFYING))
+      begin_training_step_(LearnInState::ACKNOWLEDGING);
+    else if (next == LearnInState::WATCH_MOVEMENT && confirmed_directions_ == 3) {
+      begin_probe_();
+    } else finish_(next);
     ESP_LOGI(TAG, "Learn-in step complete cmd=0x%02x -> state=%s",
              command_.payload[4], learn_in_state_str(state()));
     return;
   }
 
   if (++step->retries > packet::limits::SEND_RETRIES) {
+    // A latched completion outweighs redundant repeat failures: the receiver
+    // already confirmed, so acknowledge it instead of failing the session.
+    if (completion_received_ && step->phase != LearnInState::ACKNOWLEDGING) {
+      ESP_LOGI(TAG, "Direction repeats failed but receiver already answered; acknowledging");
+      begin_training_step_(LearnInState::ACKNOWLEDGING);
+      return;
+    }
     ESP_LOGE(TAG, "Learn-in failed in state=%s cmd=0x%02x",
              learn_in_state_str(step->phase), command_.payload[4]);
     finish_(LearnInState::FAILED);

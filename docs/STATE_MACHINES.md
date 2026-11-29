@@ -119,8 +119,8 @@ The RF task calls `poll_tx()` each iteration after `load_and_transmit()`:
 | Return | Meaning | Hub Action |
 |--------|---------|------------|
 | `TxPollResult::PENDING` | TX still in progress | Continue polling |
-| `TxPollResult::SUCCESS` | TX completed, FIFO empty | Post `TxResult{client, true}` to tx_done_queue |
-| `TxPollResult::FAILED` | TX failed or recovered | Post `TxResult{client, false}` to tx_done_queue |
+| `TxPollResult::SUCCESS` | TX completed, FIFO empty | Post `TxResult{client, true}` to rf_event_queue |
+| `TxPollResult::FAILED` | TX failed or recovered | Post `TxResult{client, false}` to rf_event_queue |
 
 ### `abort_tx()`
 
@@ -361,7 +361,7 @@ CommandSender                    Hub (Elero)                    CC1101 Driver
      |                              |   tx_pending_success_ = true |
      |                              |                              |
      |                              |<-- poll_tx() returns SUCCESS |
-     |                              |-- post TxResult{true} -----> tx_done_queue
+     |                              |-- post TxResult{true} -----> rf_event_queue
      |                              |                              |
      |<-- on_tx_complete(true) ---- |                              |
      |   send_packets = 1           |                              |

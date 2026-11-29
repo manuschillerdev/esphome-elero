@@ -14,10 +14,12 @@
 
 #include "device_type.h"
 #include "nvs_config.h"
+#include "control_link.h"
 #include "cover_sm.h"
 #include "light_sm.h"
 #include "poll_timer.h"
 #include "command_sender.h"
+#include <algorithm>
 #include <variant>
 
 namespace esphome::elero {
@@ -110,6 +112,25 @@ using DeviceLogic = std::variant<CoverDevice, LightDevice, RemoteDevice>;
 struct Device {
     bool            active{false};       ///< false = empty slot
     NvsDeviceConfig config;              ///< Persistence format, used directly
+    ControlLinks additional_links;        ///< Cover links other than the selected command route.
+    // Addressed commands can use channel zero. Learning a channel requires a nonzero channel.
+    bool has_command_route() const { return !is_remote() && config.src_address != 0; }
+    ControlLink command_link() const { return ControlLink::from(config.src_address, config.channel); }
+    template<typename F> void for_each_control_link(F &&fn) const {
+        if (!is_cover()) return;
+        if (command_link().valid()) fn(command_link());
+        for (auto link : additional_links) fn(link);
+    }
+    ControlLinks control_links() const {
+        ControlLinks links;
+        for_each_control_link([&](ControlLink link) { links.push_back(link); });
+        return links;
+    }
+    bool has_control_link(ControlLink link) const {
+        return is_cover() && link.valid() &&
+               (link == command_link() ||
+                std::find(additional_links.begin(), additional_links.end(), link) != additional_links.end());
+    }
     RfMeta          rf;                  ///< Shared RF metadata
     DeviceLogic     logic;               ///< Type-specific state (movable)
     CommandSender   sender;              ///< TX queue (non-movable, shared by covers/lights)
@@ -171,6 +192,7 @@ inline void configure_sender(CommandSender &sender, const NvsDeviceConfig &cfg) 
 inline void init_device(Device &dev, const NvsDeviceConfig &cfg) {
     dev.active = true;
     dev.config = cfg;
+    dev.additional_links.clear();
     dev.rf = {};
     dev.last_published_ms = 0;
 
@@ -196,6 +218,7 @@ inline void init_device(Device &dev, const NvsDeviceConfig &cfg) {
 inline void deactivate_device(Device &dev) {
     dev.active = false;
     dev.config = NvsDeviceConfig{};
+    dev.additional_links.clear();
     dev.rf = {};
     dev.last_published_ms = 0;
     dev.logic = CoverDevice{};  // Reset variant to default

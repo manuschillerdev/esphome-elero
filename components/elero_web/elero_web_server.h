@@ -105,18 +105,17 @@ class EleroWebServer : public Component, public OutputAdapter {
   void handle_learn_in_cancel_(struct mg_connection *c);
 
   /// Serialize one device's NvsDeviceConfig into a `DeviceSnapshot` JSON object.
-  void build_device_snapshot_(const NvsDeviceConfig &cfg, JsonObject out);
+  void build_device_snapshot_(const Device &dev, JsonObject out);
   static void build_cover_commands_(const NvsDeviceConfig &cfg, JsonObject out);
   /// Build the full `ConfigSnapshot` envelope for the current registry state.
   std::string build_config_snapshot_json_();
 
   /// Dispatch a command byte to a known device with proper FSM + follow-ups.
   /// This is the single low-level primitive — cmd handler calls into this.
-  bool dispatch_device_command_(Device &dev, uint8_t cmd_byte);
 
   // Parse NvsDeviceConfig / NvsGroupConfig from JSON objects
   bool parse_device_config_(JsonObject root, NvsDeviceConfig &config, std::string &error,
-                            bool preserve_commands = false);
+                            bool partial_edit = false);
   bool parse_group_config_(JsonObject root, NvsGroupConfig &config, std::string &error);
 
   LearnInState last_learn_in_state_{LearnInState::IDLE};

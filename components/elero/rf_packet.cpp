@@ -1,5 +1,12 @@
-#include "elero.h"
+#include "rf_packet_info.h"
 #include "esphome/core/log.h"
+#include <cstring>
+
+#ifdef UNIT_TEST
+#ifndef ESP_LOGV
+#define ESP_LOGV(tag, format, ...) ((void)0)
+#endif
+#endif
 
 namespace esphome::elero {
 
@@ -33,6 +40,10 @@ optional<RfPacketInfo> RfPacketInfo::decode(const uint8_t *buf, size_t buf_len) 
   pkt.lqi = r.lqi;
   pkt.crc_ok = (r.crc_ok != 0);
   pkt.hop = r.hop;
+  pkt.encrypted_block = r.encrypted_block;
+  pkt.prefix_offset = r.prefix_offset;
+  pkt.tail_offset = r.tail_offset;
+  pkt.selector_count = r.valid && uses_one_byte_selector_envelope(r.type) ? r.num_dests : 0;
   memcpy(pkt.payload, r.payload, sizeof(pkt.payload));
   pkt.trailing_length = r.trailing.length;
 

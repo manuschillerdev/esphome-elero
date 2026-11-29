@@ -1,3 +1,4 @@
+import {ControlLink} from './ControlLink';
 import {DeviceType} from './DeviceType';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
@@ -8,6 +9,10 @@ import {CoverTiltMode} from './CoverTiltMode';
  * lights include dim_ms, remotes have only address/device_type/name.
  */
 interface DeviceUpsertedData {
+  /**
+   * Configured links for this cover, including the selected command route.
+   */
+  'links'?: ControlLink[];
   /**
    * 3-byte device address (hex string)
    * @example 0xa831e5
