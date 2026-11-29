@@ -1,5 +1,73 @@
 # Elero Learn-In Protocol — Hardware-Validated Reference
 
+## 0. Sequence overview
+
+```mermaid
+sequenceDiagram
+    participant UI as Operator (WS/UI)
+    participant Hub as Hub (LearnInManager)
+    participant RX as Receiver (blind)
+    participant Rem as Trained Remote (passive)
+
+    Note over Rem: never touched - its address is only emulated
+
+    UI->>Hub: learn_in_start(auto_pair, receiver, remote_addr, remote_ch, new_ch)
+
+    Note over Hub,RX: Phase 1 — standby under borrowed identity
+    Hub->>RX: 6A / 00 04 / E1  (src = remote_addr, remote_ch) x3
+    RX-->>Hub: CA STOPPED addressed to remote_addr
+    Note over Hub: identity swap: src = hub_addr, channel = new_ch
+
+    Note over Hub,RX: Phase 2 — pairing under hub identity
+    Hub->>RX: P1  70 / 00 03 / 80 x3
+    RX-->>Hub: D4 phase ack (short, blockless) ~0.1-0.3 s later
+    Note over Hub: wait 2.1 s
+    Hub->>RX: P2  F8 / 00 00 / zero block x3
+    Note over Hub: wait 0.5 s
+    Hub->>RX: P3  78 / 04 01 / 00 x3
+    Note over RX: starts jogging (no RF status during jogs)
+
+    Note over Hub,RX: Phase 3 — direction confirms (alternating, ~1.2 s apart, 2-3x each)
+    Hub->>RX: 78 / 00 01 / 40 (DOWN) x3
+    Hub->>RX: 78 / 00 01 / 20 (UP) x3
+    Note over RX: link (hub_addr, new_ch) learned — silently
+
+    Note over Hub,RX: Phase 4 — functional completion check
+    Hub->>RX: UP  (src = hub_addr, new_ch)
+    RX-->>Hub: CA MOVING_UP addressed to hub_addr  => paired
+    Hub->>RX: STOP
+    RX-->>Hub: CA STOPPED addressed to hub_addr
+```
+
+Optional, documented but never observed on the tested receiver: completion
+`D4` (dest `000000`, fwd = hub) answered by the hub with `78 / 08 01 / 00`.
+
+State machine view (`LearnInManager`, AUTO_PAIR):
+
+```mermaid
+flowchart TD
+    A[learn_in_start auto_pair] --> V{valid? receiver, remote addr/ch, not busy}
+    V -- no --> REJ[reject, stay IDLE]
+    V -- yes --> S1[OPENING_STANDBY: TX 6A/E1 as remote_addr x3]
+    S1 -->|TX ok| SWAP[swap identity: src=hub_addr, ch=new_ch]
+    S1 -->|retries exhausted| F[FAILED]
+    SWAP -->|+1.0 s| P1[TRAIN_P1: TX 70/80 x3]
+    P1 -->|+2.1 s| P2[TRAIN_P2: TX F8/zero x3]
+    P2 -->|+0.5 s| P3[TRAIN_P3: TX 78/00 x3]
+    P3 --> W[WATCH_MOVEMENT: receiver jogging]
+    P1 -.->|short D4 phase ack| T1[telemetry log only]
+    W -->|confirm_down| CD[TRAIN_DOWN: TX 78/40 x3]
+    W -->|confirm_up| CU[TRAIN_UP: TX 78/20 x3]
+    CD --> W
+    CU --> W
+    W -->|D4 dest=000000, fwd=hub, ch match, CRC ok, both dirs| ACK[ACKNOWLEDGING: TX 78/08 01/00 x3]
+    ACK --> AS[ACK_SENT - done]
+    W -->|300 s session exceeded| TO[TIMED_OUT]
+    W -->|functional probe answered by new link| DONE[PAIRED - practical criterion]
+    A -.->|cancel| X[CANCELLED]
+    W -.->|cancel| X
+```
+
 > **Status of claims.** Every statement is tagged:
 > **[HW]** = verified on real hardware (2026-11-29, receiver `0xe73438` "Speis",
 > Heltec WiFi LoRa 32 V4 / SX1262 gateway, firmware from PR #121 + AUTO_PAIR PoC,
