@@ -71,21 +71,6 @@ static void stream_index_body(struct mg_connection *c) {
   }
 }
 
-static uint32_t derive_default_virtual_remote_address(uint32_t fallback = 1) {
-#ifdef USE_ESP32
-  uint8_t mac[6] = {0};
-  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-    return fallback;
-  }
-  uint32_t addr = (static_cast<uint32_t>(mac[3]) << 16) |
-                  (static_cast<uint32_t>(mac[4]) << 8) |
-                  static_cast<uint32_t>(mac[5]);
-  return addr != 0 ? addr : fallback;
-#else
-  return fallback;
-#endif
-}
-
 /// Parse hex string ("0xNN" or decimal) to uint8_t, returning default if missing/null
 static uint8_t parse_hex_or(JsonObject root, const char *key, uint8_t def) {
   if (!root[key]) return def;
@@ -480,30 +465,18 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
         return false;
       }
 
-      // Route through registry for known devices (non-blocking, coordinated TX)
-      auto *registry = this->parent_->get_registry();
-      if (registry != nullptr && !root["force_raw"].as<bool>()) {
-        Device *dev = registry->find(dst_addr);
-        if (dev != nullptr) {
-          if (!this->dispatch_device_command_(*dev, raw_command)) {
-            this->ws_send(c, "error", "{\"msg\":\"Command queue full\"}");
-          }
-          return true;
-        }
-      } else if (registry != nullptr && registry->find(dst_addr) != nullptr) {
-        ESP_LOGW(TAG, "force_raw: bypassing registry for saved device 0x%06" PRIx32 " (bench use only)", dst_addr);
-      }
-
-      // Unknown address → raw TX (blocking, debug only)
       uint8_t payload_1 = parse_hex_or(root, "payload_1", packet::defaults::PAYLOAD_1);
       uint8_t payload_2 = parse_hex_or(root, "payload_2", packet::default_payload_2(msg_type));
       uint8_t type2_val = parse_hex_or(root, "type2", packet::defaults::TYPE2);
       uint8_t hop = parse_hex_or(root, "hop", packet::defaults::HOP);
 
-      bool success = this->parent_->send_raw_command(
-          dst_addr, src_addr, channel, raw_command,
-          payload_1, payload_2, msg_type, type2_val, hop);
-      ESP_LOGI(TAG, "Raw TX to 0x%06" PRIx32 " cmd=0x%02x: %s", dst_addr, raw_command, success ? "OK" : "FAIL");
+      // The hub owns routing: saved devices go through the registry; bench_raw
+      // forces a raw transmission (logged by the hub).
+      bool success = this->parent_->dispatch_command(dst_addr, src_addr, channel, raw_command,
+                                                     payload_1, payload_2, msg_type, type2_val, hop,
+                                                     root["force_raw"] | false);
+      ESP_LOGI(TAG, "Command to 0x%06" PRIx32 " cmd=0x%02x: %s", dst_addr, raw_command, success ? "OK" : "FAIL");
+      if (!success) this->ws_send(c, "error", "{\"msg\":\"Command rejected or queue full\"}");
       return true;
     }
 
@@ -552,7 +525,7 @@ std::string EleroWebServer::build_config_json() {
     // Assign std::string by value — ArduinoJson copies, so we don't depend on
     // the registry's std::string outliving the document.
     hub["name"] = registry ? registry->hub_display_name() : App.get_name();
-    hub["default_src_address"] = hex_str(derive_default_virtual_remote_address());
+    hub["default_src_address"] = hex_str(this->parent_->default_remote_address());
 
     // radio — RF hardware configuration and capabilities
     auto *drv = this->parent_->get_driver();
@@ -1262,13 +1235,13 @@ void EleroWebServer::handle_learn_in_start_(struct mg_connection *c, JsonObject 
   LearnInStartRequest request{};
   request.src_addr = parse_hex32(root, "src_address");
   if (request.src_addr == 0) {
-    request.src_addr = derive_default_virtual_remote_address();
+    request.src_addr = this->parent_->default_remote_address();
   }
   request.channel = root["channel"] | 0;
   request.packets = parse_hex_or(root, "packets", packet::program::PACKETS);
   request.session_timeout_ms = root["session_timeout_ms"] | 300000;
 
-  if (const char *error = parse_training_request(root, derive_default_virtual_remote_address(0), request)) {
+  if (const char *error = parse_training_request(root, request)) {
     this->ws_send(c, "error", build_web_json([&](JsonObject reply) { reply["msg"] = error; }));
     return;
   }

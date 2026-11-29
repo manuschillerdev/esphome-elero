@@ -282,6 +282,8 @@ struct ParseResult {
   uint8_t payload[COMMAND_BLOCK_SIZE]{};
   bool encrypted_block{true};  ///< False for the short 0xD4 phase ack (plain tail, no block)
   FrameTail trailing{};
+  uint8_t prefix_offset{0};  ///< In raw: start of the 2-byte prefix (only with encrypted_block)
+  uint8_t tail_offset{0};    ///< In raw: start of the trailing bytes
   uint8_t command{0};     ///< Command byte (for command/selector packets)
   uint8_t state{0};       ///< State byte (for status packets)
 };

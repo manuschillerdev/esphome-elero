@@ -11,6 +11,7 @@ struct RfTaskRequest {
   enum class Type : uint8_t { TX, REINIT_FREQ } type;
   TxClient *client{nullptr};
   uint32_t attempt{0};
+  uint32_t not_after_ms{0};  ///< TX deadline (client-supplied); 0 = no expiry
   union {
     EleroCommand cmd;
     struct { uint8_t f2, f1, f0; } freq;

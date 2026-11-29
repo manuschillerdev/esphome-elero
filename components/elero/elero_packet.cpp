@@ -184,6 +184,7 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
     }
     if (r.num_dests != 0) r.dst_addr = r.dst_addrs[0];
     r.encrypted_block = false;
+    r.tail_offset = static_cast<uint8_t>(dests_end);
     r.trailing.length = static_cast<uint8_t>(frame_end - dests_end);
     memcpy(r.trailing.bytes, raw + dests_end, r.trailing.length);
     r.valid = true;
@@ -209,6 +210,8 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
 
   memcpy(r.payload, raw + block, sizeof(r.payload));
   protocol::msg_decode(r.payload);
+  r.prefix_offset = static_cast<uint8_t>(block - PREFIX_SIZE);
+  r.tail_offset = static_cast<uint8_t>(tail);
   r.trailing.length = static_cast<uint8_t>(frame_end - tail);
   memcpy(r.trailing.bytes, raw + tail, r.trailing.length);
 

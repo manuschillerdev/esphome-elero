@@ -13,6 +13,7 @@
 
 #ifdef USE_ESP32
 #include <esp_timer.h>
+#include <esp_mac.h>
 #include <esp_task_wdt.h>
 #endif
 
@@ -43,7 +44,10 @@ void Elero::loop() {
       this->stat_tx_fail_++;
     }
     if (result.client != nullptr) {
+      if (result.success) this->last_aired_client_ = result.client;  // airtime order, not queue order
       result.client->complete_tx_attempt(result.attempt, result.success);
+    } else if (result.success) {
+      this->last_aired_client_ = nullptr;  // raw bench transmission
     }
   }
 
@@ -325,11 +329,8 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.cmd = cmd;
   req.client = client;
   req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
-  if (xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS) {
-    this->last_tx_client_ = client;
-    return true;
-  }
-  return false;
+  req.not_after_ms = client != nullptr ? client->tx_not_after_ms() : 0;
+  return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
 #else
   return false;
 #endif
@@ -364,8 +365,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   // 0xD4: completion frames; 0xCA: probe replies (functional completion proof
   // on receivers that never send 0xD4). Cheap early-out when no session runs.
   if ((pkt.type == 0xd4 || pkt.type == 0xca) && this->learn_in_.is_active())
-    this->learn_in_.on_receiver_frame({pkt.raw, pkt.raw_len}, pkt.timestamp_ms,
-                                      this->last_tx_client_ == &this->learn_in_);
+    this->learn_in_.on_receiver_frame(pkt, this->last_aired_client_ == &this->learn_in_);
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
@@ -392,12 +392,42 @@ bool Elero::start_learn_in(const LearnInStartRequest &request) {
     auto *cover = this->registry_ != nullptr ? this->registry_->find(receiver, DeviceType::COVER) : nullptr;
     return cover != nullptr && cover->config.src_address == src && cover->config.channel == channel;
   };
-  if (!learn_in_request_allowed(request, saved_link)) {
+  if (!learn_in_request_allowed(request, this->default_remote_address(), saved_link)) {
     ESP_LOGW(TAG, "Learn-in rejected by admission rules (mode=%u receiver=0x%06" PRIx32 ")",
              static_cast<unsigned>(request.mode), request.receiver);
     return false;
   }
   return learn_in_.start(request);
+}
+
+uint32_t Elero::default_remote_address() const {
+#ifdef USE_ESP32
+  uint8_t mac[6] = {0};
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) return 1;
+  const uint32_t addr = (static_cast<uint32_t>(mac[3]) << 16) |
+                        (static_cast<uint32_t>(mac[4]) << 8) | static_cast<uint32_t>(mac[5]);
+  return addr != 0 ? addr : 1;
+#else
+  return 1;
+#endif
+}
+
+bool Elero::dispatch_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
+                             uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2,
+                             uint8_t hop, bool bench_raw) {
+  if (this->registry_ != nullptr) {
+    Device *dev = this->registry_->find(dst_addr);
+    if (dev != nullptr && !bench_raw) {
+      // Saved devices take the registry path, like MQTT and the native API.
+      if (dev->is_cover()) return this->registry_->command_cover(*dev, command);
+      if (dev->is_light()) return this->registry_->command_light(*dev, command);
+      return dev->sender.enqueue(command);
+    }
+    if (dev != nullptr)
+      ESP_LOGW(TAG, "bench_raw: bypassing registry for saved device 0x%06" PRIx32, dst_addr);
+  }
+  return this->send_raw_command(dst_addr, src_addr, channel, command, payload_1, payload_2, type, type2,
+                                hop, {}, {});
 }
 
 bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
@@ -426,7 +456,6 @@ bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t chann
   req.client = nullptr;  // No completion callback
 
   if (xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS) {
-    this->last_tx_client_ = nullptr;  // raw bench TX is never the learn-in probe
     ++raw_msg_cnt;
     if (raw_msg_cnt > packet::limits::COUNTER_MAX)
       raw_msg_cnt = 1;

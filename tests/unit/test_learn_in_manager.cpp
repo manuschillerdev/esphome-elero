@@ -58,12 +58,35 @@ class LearnInManagerTest : public ::testing::Test {
     root["receiver_address"] = "0x040506";
     root["confirm_all_receivers"] = confirm_all;
     LearnInStartRequest request{source, 1};
-    return !parse_training_request(root, 0x010203, request) && manager_.start(request);
+    return !parse_training_request(root, request) && manager_.start(request);
   }
 
   static bool no_saved_link(uint32_t, uint32_t, uint8_t) { return false; }
   static bool saved_link(uint32_t receiver, uint32_t src, uint8_t channel) {
     return receiver == 0x040506 && src == 0x010203 && channel == 1;
+  }
+
+  // Deliver raw bytes through the decoder, as the hub's dispatch path does.
+  void deliver_at(const uint8_t *raw, size_t len, uint32_t rx_ms, bool hub_last_aired_was_probe) {
+    auto frame = RfPacketInfo::decode(raw, len);
+    ASSERT_TRUE(frame.has_value());
+    frame->timestamp_ms = rx_ms;
+    manager_.on_receiver_frame(*frame, hub_last_aired_was_probe);
+  }
+
+  template<size_t N>
+  void deliver_at(const std::array<uint8_t, N> &raw, uint32_t rx_ms, bool hub_last_aired_was_probe = true) {
+    deliver_at(raw.data(), raw.size(), rx_ms, hub_last_aired_was_probe);
+  }
+
+  template<size_t N>
+  void deliver(const uint8_t (&raw)[N], bool hub_last_aired_was_probe = true) {
+    deliver_at(raw, N, mock_time_.millis(), hub_last_aired_was_probe);
+  }
+
+  template<size_t N>
+  void deliver(const std::array<uint8_t, N> &raw, bool hub_last_aired_was_probe = true) {
+    deliver_at(raw.data(), raw.size(), mock_time_.millis(), hub_last_aired_was_probe);
   }
 
   // Transmit a step identified by fields instead of a pinned hex fixture.
@@ -138,7 +161,7 @@ class LearnInManagerTest : public ::testing::Test {
     root["remote_channel"] = 2;
     if (remote_counter != 0) root["remote_counter"] = remote_counter;
     LearnInStartRequest request{0x010203, 1};
-    return !parse_training_request(root, 0x010203, request) && manager_.start(request);
+    return !parse_training_request(root, request) && manager_.start(request);
   }
 
   void start_training(bool after_standby = false) {
@@ -183,7 +206,7 @@ TEST_F(LearnInManagerTest, StandbyPairAndRemoveGatewayChannel) {
   const auto parsed = packet::parse_packet(reply.data(), reply.size());
   ASSERT_TRUE(parsed.complete_frame);
   ASSERT_EQ(parsed.type, 0xd4);
-  manager_.on_receiver_frame(reply);
+  deliver(reply);
   ASSERT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
   ASSERT_TRUE(manager_.confirm_down());
   transmit("1d057810000101010203010203010203010405060001aa821504aa7266be");
@@ -194,15 +217,27 @@ TEST_F(LearnInManagerTest, StandbyPairAndRemoveGatewayChannel) {
   transmit_step(packet::msg_type::COMMAND, packet::command::STOP, 0, packet::defaults::PAYLOAD_2, 7);
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
-  for (size_t offset : std::array<size_t, 8>{0, packet::pkt_offset::TYPE, packet::pkt_offset::CHANNEL, packet::pkt_offset::SRC_ADDR,
-                      packet::pkt_offset::FWD_ADDR, packet::pkt_offset::NUM_DESTS, packet::pkt_offset::FIRST_DEST, reply.size() - 1}) {
-    auto other = reply;
-    other[offset] ^= 0x80;
-    manager_.on_receiver_frame(other);
-    EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+  // Wrong fields must not trigger the acknowledgement (decoded-event view).
+  {
+    auto decoded = RfPacketInfo::decode(reply.data(), reply.size());
+    ASSERT_TRUE(decoded.has_value());
+    const auto reject_keeps_watch = [&](void (*mutate)(RfPacketInfo &)) {
+      RfPacketInfo other = *decoded;
+      mutate(other);
+      other.timestamp_ms = mock_time_.millis();
+      manager_.on_receiver_frame(other, true);
+      EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+    };
+    reject_keeps_watch([](RfPacketInfo &p) { p.type ^= 0x80; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.channel ^= 0x80; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.src ^= 0x80; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.raw[packet::pkt_offset::FWD_ADDR] ^= 0x80; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.num_address_dests = 2; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.dst_addrs[0] ^= 0x80; });
+    reject_keeps_watch([](RfPacketInfo &p) { p.crc_ok = false; });
   }
-  manager_.on_receiver_frame(reply);
-  manager_.on_receiver_frame(reply);
+  deliver(reply);
+  deliver(reply);
   transmit("1d0878100001010102030102030102030104050608017cef32288443fcc9");
   EXPECT_EQ(manager_.state(), LearnInState::ACK_SENT);
   EXPECT_FALSE(manager_.is_active());
@@ -212,12 +247,12 @@ TEST_F(LearnInManagerTest, StandbyPairAndRemoveGatewayChannel) {
   LearnInStartRequest check{0x010203, 1};
   check.mode = LearnInMode::REMOVE_LINK;
   check.receiver = 0x040506;
-  EXPECT_FALSE(learn_in_request_allowed(check, saved_link));  // unconfirmed
+  EXPECT_FALSE(learn_in_request_allowed(check, 0x010203, saved_link));  // unconfirmed
   check.confirm_all_receivers = true;
-  EXPECT_TRUE(learn_in_request_allowed(check, saved_link));
-  EXPECT_FALSE(learn_in_request_allowed(check, no_saved_link));
+  EXPECT_TRUE(learn_in_request_allowed(check, 0x010203, saved_link));
+  EXPECT_FALSE(learn_in_request_allowed(check, 0x010203, no_saved_link));
   check.allow_unsaved_link = true;
-  EXPECT_TRUE(learn_in_request_allowed(check, no_saved_link));
+  EXPECT_TRUE(learn_in_request_allowed(check, 0x010203, no_saved_link));
 
   ASSERT_TRUE(start_web("remove_link", true));
   transmit("1b09451000010101020301020301020301010001693ef77c530419bc");
@@ -261,12 +296,12 @@ TEST_F(LearnInManagerTest, AutoPairEmulatesRemoteThenTrainsGateway) {
 
   // A completion frame addressed to the emulated transmitter must be ignored.
   auto reply = make_d4_reply(0x040506, 0x0a0b0c);
-  manager_.on_receiver_frame(reply);
+  deliver(reply);
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   // Forwarded to the gateway address it triggers the acknowledgement.
   reply = make_d4_reply(0x040506, 0x010203);
-  manager_.on_receiver_frame(reply);
+  deliver(reply);
   transmit("1d0878100001010102030102030102030104050608017cef32288443fcc9");
   EXPECT_EQ(manager_.state(), LearnInState::ACK_SENT);
   EXPECT_FALSE(manager_.is_active());
@@ -279,13 +314,21 @@ TEST_F(LearnInManagerTest, AutoPairValidatesRemoteFields) {
   root["channel"] = 1;
   root["receiver_address"] = "0x040506";
   LearnInStartRequest request{0x010203, 1};
-  EXPECT_NE(parse_training_request(root, 0x010203, request), nullptr);  // no remote address
-  root["remote_address"] = "0x010203";  // the gateway's own address
+  EXPECT_NE(parse_training_request(root, request), nullptr);  // no remote address
+  root["remote_address"] = "0x010203";  // the gateway's own address: fine syntax...
   root["remote_channel"] = 2;
-  EXPECT_NE(parse_training_request(root, 0x010203, request), nullptr);
+  EXPECT_EQ(parse_training_request(root, request), nullptr);
+  // ...but the hub's admission rules reject emulating the gateway itself.
+  EXPECT_FALSE(learn_in_request_allowed(request, 0x010203, no_saved_link));
   root["remote_address"] = "0x0a0b0c";
   root["remote_channel"] = 0;
-  EXPECT_NE(parse_training_request(root, 0x010203, request), nullptr);
+  EXPECT_NE(parse_training_request(root, request), nullptr);
+
+  // Hub admission also rejects a foreign source address for pairing modes.
+  LearnInStartRequest foreign{0x0a0b0c, 1};
+  foreign.mode = LearnInMode::TRAIN;
+  foreign.receiver = 0x040506;
+  EXPECT_FALSE(learn_in_request_allowed(foreign, 0x010203, no_saved_link));
 
   // The manager itself rejects a missing trained transmitter identity.
   LearnInStartRequest direct{0x010203, 1};
@@ -311,15 +354,15 @@ TEST_F(LearnInManagerTest, RemoveLinkAdmissionRulesLiveAtTheHub) {
   root["receiver_address"] = "0x040506";
   LearnInStartRequest request{0x010203, 1};
   // The web adapter now only parses syntax; admission is the hub's decision.
-  EXPECT_EQ(parse_training_request(root, 0x010203, request), nullptr);
+  EXPECT_EQ(parse_training_request(root, request), nullptr);
   EXPECT_EQ(request.mode, LearnInMode::REMOVE_LINK);
   EXPECT_FALSE(request.confirm_all_receivers);
   root["confirm_all_receivers"] = true;
   root["allow_unsaved_link"] = true;
-  EXPECT_EQ(parse_training_request(root, 0x010203, request), nullptr);
+  EXPECT_EQ(parse_training_request(root, request), nullptr);
   EXPECT_TRUE(request.confirm_all_receivers);
   EXPECT_TRUE(request.allow_unsaved_link);
-  EXPECT_TRUE(learn_in_request_allowed(request, no_saved_link));
+  EXPECT_TRUE(learn_in_request_allowed(request, 0x010203, no_saved_link));
 }
 
 TEST_F(LearnInManagerTest, ShortPhaseAckDoesNotDisturbTraining) {
@@ -330,7 +373,7 @@ TEST_F(LearnInManagerTest, ShortPhaseAckDoesNotDisturbTraining) {
   const uint8_t ack[] = {0x1a, 0x03, 0xd4, 0x10, 0x00, 0x01, 0x00, 0x04, 0x05, 0x06,
                          0x04, 0x05, 0x06, 0x04, 0x05, 0x06, 0x01, 0x81, 0xa1, 0x02,
                          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x80};
-  manager_.on_receiver_frame(ack);
+  deliver(ack);
   EXPECT_EQ(manager_.state(), LearnInState::TRAIN_P2);
   mock_time_.advance(2100);
   transmit("1d02f8100001010102030102030102030104050600000000000000000000");  // P2 on schedule
@@ -339,7 +382,9 @@ TEST_F(LearnInManagerTest, ShortPhaseAckDoesNotDisturbTraining) {
 
 // ─── Review findings (PR #121 hub review) ────────────────────────────────────
 
-TEST_F(LearnInManagerTest, QueuedRemovalDoesNotTransmitAfterDeadline) {
+TEST_F(LearnInManagerTest, QueuedWorkCarriesSessionDeadline) {
+  // The manager exposes the deadline as request data; the transport enforces
+  // it (rf_transport drops expired requests without transmitting).
   LearnInStartRequest req{};
   req.src_addr = 0x010203;
   req.channel = 1;
@@ -347,18 +392,12 @@ TEST_F(LearnInManagerTest, QueuedRemovalDoesNotTransmitAfterDeadline) {
   req.mode = LearnInMode::REMOVE_LINK;
   req.session_timeout_ms = 5000;
   ASSERT_TRUE(manager_.start(req));
+  EXPECT_EQ(manager_.tx_not_after_ms(), 5000u);
   manager_.loop(&hub_);
-  ASSERT_NE(hub_.client, nullptr);  // admitted before the deadline
-  const auto attempt = hub_.attempt;
-  mock_time_.advance(4999);
-  EXPECT_TRUE(manager_.is_current_tx_attempt(attempt));
-  mock_time_.advance(2);  // past the 5000 ms deadline
-  // The radio task consults this before starting queued work (rf_transport).
-  EXPECT_FALSE(manager_.is_current_tx_attempt(attempt));
-  hub_.complete(false);  // the transport drops the expired request silently
-  manager_.loop(&hub_);
-  EXPECT_EQ(manager_.state(), LearnInState::TIMED_OUT);
-  EXPECT_EQ(hub_.request_count, 1);  // never re-queued after the deadline
+  ASSERT_NE(hub_.client, nullptr);
+  transmit_step(packet::msg_type::BUTTON_GROUP, 0x92, 0, 1, 1);
+  EXPECT_EQ(manager_.state(), LearnInState::REMOVAL_SENT);
+  EXPECT_EQ(manager_.tx_not_after_ms(), 0u);  // terminal state disarms
 }
 
 TEST_F(LearnInManagerTest, ProbeReplyCompletesPairingWithoutD4) {
@@ -376,7 +415,7 @@ TEST_F(LearnInManagerTest, ProbeReplyCompletesPairingWithoutD4) {
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   // A status reply before any probe is ignored.
-  manager_.on_receiver_frame(make_status_reply(0x040506, 0x010203));
+  deliver(make_status_reply(0x040506, 0x010203));
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   ASSERT_TRUE(manager_.confirm_down());
@@ -389,11 +428,11 @@ TEST_F(LearnInManagerTest, ProbeReplyCompletesPairingWithoutD4) {
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   // A reply addressed to somebody else does not complete the session.
-  manager_.on_receiver_frame(make_status_reply(0x040506, 0x040506));
+  deliver(make_status_reply(0x040506, 0x040506));
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   // A reply addressed to the gateway identity proves the link was learned.
-  manager_.on_receiver_frame(make_status_reply(0x040506, 0x010203));
+  deliver(make_status_reply(0x040506, 0x010203));
   transmit_step(0x78, 0x00, 8, 1, 7);  // Pdone ack
   EXPECT_EQ(manager_.state(), LearnInState::ACK_SENT);
   EXPECT_FALSE(manager_.is_active());
@@ -420,7 +459,7 @@ TEST_F(LearnInManagerTest, CompletionLatchedDuringProbing) {
   EXPECT_EQ(manager_.state(), LearnInState::PROBING);
   manager_.loop(&hub_);
   hub_.complete(true);  // probe packet 1
-  manager_.on_receiver_frame(make_d4_reply(0x040506, 0x010203));
+  deliver(make_d4_reply(0x040506, 0x010203));
   EXPECT_EQ(manager_.state(), LearnInState::PROBING);  // latched, not immediate
   mock_time_.advance(packet::button::INTER_PACKET_MS);
   manager_.loop(&hub_);
@@ -457,7 +496,7 @@ TEST_F(LearnInManagerTest, RedundantDirectionPressDoesNotDiscardCompletion) {
   manager_.loop(&hub_);
   // The completion arrives before the redundant step has transmitted anything.
   // Both directions are already confirmed, so it must not be discarded.
-  manager_.on_receiver_frame(make_d4_reply(0x040506, 0x010203));
+  deliver(make_d4_reply(0x040506, 0x010203));
   hub_.queue_accepts = true;
   transmit_step(0x78, 0x20, 0, 1, 7);  // redundant UP finally goes out
   transmit_step(0x78, 0x00, 8, 1, 8);  // ... and the completion is acknowledged
@@ -484,7 +523,7 @@ TEST_F(LearnInManagerTest, CompletionBeforeSecondDirectionTransmitsIsIgnored) {
   hub_.queue_accepts = false;
   ASSERT_TRUE(manager_.confirm_up());
   manager_.loop(&hub_);
-  manager_.on_receiver_frame(make_d4_reply(0x040506, 0x010203));
+  deliver(make_d4_reply(0x040506, 0x010203));
   hub_.queue_accepts = true;
   transmit_step(0x78, 0x20, 0, 1, 5);
   // Not latched: the session probes instead of acknowledging.
@@ -510,7 +549,7 @@ TEST_F(LearnInManagerTest, FailedRedundantRepeatStillAcknowledges) {
   manager_.loop(&hub_);
   hub_.complete(true);  // first UP copy went out
   // The receiver completes; the remaining UP copies are redundant.
-  manager_.on_receiver_frame(make_d4_reply(0x040506, 0x010203));
+  deliver(make_d4_reply(0x040506, 0x010203));
   mock_time_.advance(packet::button::INTER_PACKET_MS);
   manager_.loop(&hub_);
   for (int i = 0; i <= packet::limits::SEND_RETRIES; ++i) {
@@ -544,13 +583,12 @@ TEST_F(LearnInManagerTest, ProbeReplyRequiresProbeToBeLatestTx) {
 
   // A reply that follows an unrelated hub command (e.g. MQTT STOP on another
   // link) is not probe evidence — the hub's latest TX was not the probe.
-  manager_.on_receiver_frame(make_status_reply(0x040506, 0x010203), mock_time_.millis(),
-                             /*hub_last_tx_was_probe=*/false);
+  deliver(make_status_reply(0x040506, 0x010203), /*hub_last_aired_was_probe=*/false);
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
   // A reply after the probe window is likewise rejected.
   mock_time_.advance(2001);
-  manager_.on_receiver_frame(make_status_reply(0x040506, 0x010203), mock_time_.millis());
+  deliver(make_status_reply(0x040506, 0x010203));
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 }
 
@@ -565,7 +603,7 @@ TEST_F(LearnInManagerTest, EarlyProbeReplyAcceptedMidProbe) {
   EXPECT_EQ(manager_.state(), LearnInState::PROBING);
   manager_.loop(&hub_);
   hub_.complete(true);
-  manager_.on_receiver_frame(make_status_reply(0x112233, 0x17A753), mock_time_.millis());
+  deliver(make_status_reply(0x112233, 0x17A753));
   EXPECT_EQ(manager_.state(), LearnInState::PROBING);  // latched mid-probe
   mock_time_.advance(packet::button::INTER_PACKET_MS);
   manager_.loop(&hub_);
@@ -592,34 +630,30 @@ TEST_F(LearnInManagerTest, DeadlineStaysArmedAcrossWaitStates) {
   transmit_step(0x78, 0, 4, 1, 3);
   EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
 
+  // Intermediate wait states keep the deadline armed for queued work.
+  EXPECT_EQ(manager_.tx_not_after_ms(), 5000u);
   mock_time_.current_time = 4900;  // just before the 5 s deadline
   ASSERT_TRUE(manager_.confirm_up());
   manager_.loop(&hub_);
-  ASSERT_NE(hub_.client, nullptr);  // admitted before the deadline
-  const auto attempt = hub_.attempt;
-  mock_time_.current_time = 5001;   // past the deadline while queued
-  EXPECT_FALSE(manager_.is_current_tx_attempt(attempt));  // radio must not start it
+  ASSERT_NE(hub_.client, nullptr);
+  EXPECT_EQ(manager_.tx_not_after_ms(), 5000u);
+  mock_time_.current_time = 5001;  // past the deadline while queued
   hub_.complete(false);
   manager_.loop(&hub_);
   EXPECT_EQ(manager_.state(), LearnInState::TIMED_OUT);
 }
 
-TEST_F(LearnInManagerTest, RolloverDeadlineStillVetoesQueuedWork) {
+TEST_F(LearnInManagerTest, RolloverDeadlineIsCarriedWrapped) {
   mock_time_.current_time = UINT32_MAX - 3000;
   LearnInStartRequest req{};
   req.src_addr = 0x010203;
   req.channel = 1;
   req.receiver = 0x040506;
   req.mode = LearnInMode::REMOVE_LINK;
-  req.session_timeout_ms = 5000;  // deadline wraps past UINT32_MAX
+  req.session_timeout_ms = 5000;  // deadline wraps past UINT32_MAX to 1999
   ASSERT_TRUE(manager_.start(req));
-  manager_.loop(&hub_);
-  ASSERT_NE(hub_.client, nullptr);
-  const auto attempt = hub_.attempt;
-  mock_time_.advance(4000);  // clock wrapped; deadline not yet reached
-  EXPECT_TRUE(manager_.is_current_tx_attempt(attempt));
-  mock_time_.advance(1500);  // now past the wrapped deadline
-  EXPECT_FALSE(manager_.is_current_tx_attempt(attempt));
+  // The wrapped value is carried as data; the transport compares wrap-safely.
+  EXPECT_EQ(manager_.tx_not_after_ms(), 1999u);
 }
 
 TEST_F(LearnInManagerTest, AckRetryExhaustionEndsSession) {
@@ -642,7 +676,7 @@ TEST_F(LearnInManagerTest, AckRetryExhaustionEndsSession) {
   EXPECT_EQ(manager_.state(), LearnInState::PROBING);
   manager_.loop(&hub_);
   hub_.complete(true);
-  manager_.on_receiver_frame(make_d4_reply(0x040506, 0x010203), mock_time_.millis());
+  deliver(make_d4_reply(0x040506, 0x010203));
   mock_time_.advance(packet::button::INTER_PACKET_MS);
   manager_.loop(&hub_);
   hub_.complete(true);
@@ -662,6 +696,83 @@ TEST_F(LearnInManagerTest, AckRetryExhaustionEndsSession) {
   EXPECT_EQ(manager_.state(), LearnInState::FAILED);
   manager_.loop(&hub_);
   EXPECT_EQ(hub_.request_count, requests_before + 1 + packet::limits::SEND_RETRIES);
+}
+
+TEST_F(LearnInManagerTest, ReplyBeforeProbeStartIsRejected) {
+  ASSERT_TRUE(manager_.start({0x17A753, 5}));
+  transmit_step(packet::msg_type::PROGRAM, packet::command::PROGRAM, 0, packet::button::SINGLE_PAYLOAD_2, 1);
+  ASSERT_TRUE(manager_.confirm_up());
+  transmit_step(packet::msg_type::BUTTON, packet::command::UP, 0, packet::button::SINGLE_PAYLOAD_2, 2);
+  ASSERT_TRUE(manager_.confirm_down());
+  transmit_step(packet::msg_type::BUTTON, packet::command::DOWN, 0, packet::button::SINGLE_PAYLOAD_2, 3);
+  EXPECT_EQ(manager_.state(), LearnInState::PROBING);
+
+  manager_.loop(&hub_);
+  hub_.complete(true);  // first probe copy aired now
+  const uint32_t probe_start = mock_time_.millis();
+  // A reply received before the first probe packet cannot belong to the probe.
+  deliver_at(make_status_reply(0x112233, 0x17A753), probe_start - 1);
+  EXPECT_EQ(manager_.state(), LearnInState::PROBING);
+  EXPECT_EQ(manager_.learned_receiver(), 0u);
+  // In-window reply latches and completes after the remaining copies.
+  deliver_at(make_status_reply(0x112233, 0x17A753), mock_time_.millis());
+  mock_time_.advance(packet::button::INTER_PACKET_MS);
+  manager_.loop(&hub_);
+  hub_.complete(true);
+  mock_time_.advance(packet::button::INTER_PACKET_MS);
+  manager_.loop(&hub_);
+  hub_.complete(true);
+  EXPECT_EQ(manager_.state(), LearnInState::COMPLETE);
+  EXPECT_EQ(manager_.learned_receiver(), 0x112233u);
+}
+
+TEST_F(LearnInManagerTest, ReplyAfterSessionDeadlineIsRejected) {
+  LearnInStartRequest req{};
+  req.src_addr = 0x010203;
+  req.channel = 1;
+  req.receiver = 0x040506;
+  req.mode = LearnInMode::TRAIN;
+  req.session_timeout_ms = 5000;
+  ASSERT_TRUE(manager_.start(req));
+  transmit_step(0x70, 0x80, 0, 3, 1);
+  mock_time_.advance(2100);
+  transmit_step(0xf8, 0, 0, 0, 2);
+  mock_time_.advance(500);
+  transmit_step(0x78, 0, 4, 1, 3);
+  ASSERT_TRUE(manager_.confirm_down());
+  transmit_step(0x78, 0x40, 0, 1, 4);
+  ASSERT_TRUE(manager_.confirm_up());
+  transmit_step(0x78, 0x20, 0, 1, 5);
+  transmit_step(packet::msg_type::COMMAND, packet::command::STOP, 0, packet::defaults::PAYLOAD_2, 6);
+  EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+  // Received after the 5 s session deadline, processed before the next timer check.
+  deliver_at(make_status_reply(0x040506, 0x010203), 5001);
+  EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+}
+
+TEST_F(LearnInManagerTest, PowerCycleRetryExhaustionCompletesWithoutAck) {
+  ASSERT_TRUE(manager_.start({0x17A753, 5}));
+  transmit_step(packet::msg_type::PROGRAM, packet::command::PROGRAM, 0, packet::button::SINGLE_PAYLOAD_2, 1);
+  ASSERT_TRUE(manager_.confirm_up());
+  transmit_step(packet::msg_type::BUTTON, packet::command::UP, 0, packet::button::SINGLE_PAYLOAD_2, 2);
+  ASSERT_TRUE(manager_.confirm_down());
+  transmit_step(packet::msg_type::BUTTON, packet::command::DOWN, 0, packet::button::SINGLE_PAYLOAD_2, 3);
+  EXPECT_EQ(manager_.state(), LearnInState::PROBING);
+
+  manager_.loop(&hub_);
+  hub_.complete(true);  // first probe copy went out
+  deliver(make_status_reply(0x112233, 0x17A753));  // latched mid-probe
+  mock_time_.advance(packet::button::INTER_PACKET_MS);
+  manager_.loop(&hub_);
+  for (int i = 0; i <= packet::limits::SEND_RETRIES; ++i) {
+    hub_.complete(false);
+    mock_time_.advance(packet::timing::MAX_BACKOFF_MS);
+    manager_.loop(&hub_);
+  }
+  // First enrollment has no Pdone ack: the latched reply yields complete,
+  // not the training acknowledgement.
+  EXPECT_EQ(manager_.state(), LearnInState::COMPLETE);
+  EXPECT_EQ(manager_.learned_receiver(), 0x112233u);
 }
 
 TEST_F(LearnInManagerTest, CancelKeepsTerminalResult) {
@@ -763,7 +874,7 @@ TEST_F(LearnInManagerTest, FullLearnInFlowCompletes) {
   transmit_step(packet::msg_type::BUTTON, packet::command::STOP, 0, packet::button::SINGLE_PAYLOAD_2, 4);
   EXPECT_EQ(manager_.state(), LearnInState::VERIFYING);
   // The fresh link answers; the manager learns the receiver address from it.
-  manager_.on_receiver_frame(make_status_reply(0x112233, 0x17A753), mock_time_.millis());
+  deliver(make_status_reply(0x112233, 0x17A753));
   EXPECT_EQ(manager_.state(), LearnInState::COMPLETE);
   EXPECT_EQ(manager_.learned_receiver(), 0x112233u);
 }
@@ -786,7 +897,7 @@ TEST_F(LearnInManagerTest, PowerCycleIgnoresReplyBeforeProbe) {
   ASSERT_TRUE(manager_.start({0x17A753, 5}));
   manager_.loop(&hub_);
   hub_.complete(true);
-  manager_.on_receiver_frame(make_status_reply(0x112233, 0x17A753));
+  deliver(make_status_reply(0x112233, 0x17A753));
   EXPECT_EQ(manager_.state(), LearnInState::PROGRAMMING);
   EXPECT_EQ(manager_.learned_receiver(), 0u);
 }

@@ -44,7 +44,6 @@ inline std::string build_rf_json(const RfPacketInfo &pkt) {
       destinations.add(hex_str(pkt.dst_addrs[i]));
 
     const size_t first = packet::pkt_offset::FIRST_DEST;
-    const size_t prefix = first + pkt.destination_bytes;
     auto selectors = root["selectors"].to<JsonArray>();
     if (packet::uses_one_byte_selector_envelope(pkt.type)) {
       for (uint8_t selector : raw.subspan(first, raw[packet::pkt_offset::NUM_DESTS])) selectors.add(selector);
@@ -55,14 +54,12 @@ inline std::string build_rf_json(const RfPacketInfo &pkt) {
       root["encoded_bytes"] = format_rf_bytes({pkt.encoded_block(), packet::COMMAND_BLOCK_SIZE});
     }
     // The short 0xD4 phase ack has no prefix or encrypted block on the wire;
-    // report only what the receiver actually sent.
-    const size_t tail_start = prefix +
-        (pkt.encrypted_block ? packet::PREFIX_SIZE + packet::COMMAND_BLOCK_SIZE : 0);
+    // report only what the receiver actually sent. Offsets come from the decoder.
     if (pkt.encrypted_block) {
-      root["prefix"] = format_rf_bytes(raw.subspan(prefix, packet::PREFIX_SIZE));
+      root["prefix"] = format_rf_bytes(raw.subspan(pkt.prefix_offset, packet::PREFIX_SIZE));
       root["decoded_bytes"] = format_rf_bytes(pkt.payload);
     }
-    root["trailing"] = format_rf_bytes(raw.subspan(tail_start, pkt.trailing_length));
+    root["trailing"] = format_rf_bytes(raw.subspan(pkt.tail_offset, pkt.trailing_length));
   });
 }
 

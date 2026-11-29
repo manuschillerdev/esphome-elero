@@ -141,6 +141,7 @@ add_executable(test_learn_in_manager
   ${ELERO_PACKET_SRC}
   ${ELERO_LEARN_IN_SRC}
   ${ELERO_TIME_PROVIDER_SRC}
+  ${COMPONENTS_DIR}/elero/rf_packet.cpp
 )
 target_compile_definitions(test_learn_in_manager PRIVATE UNIT_TEST)
 target_link_libraries(test_learn_in_manager GTest::gtest_main ArduinoJson)

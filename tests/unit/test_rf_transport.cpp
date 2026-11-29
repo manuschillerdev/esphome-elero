@@ -102,6 +102,26 @@ class RfTransportTest : public ::testing::Test {
 };
 }
 
+TEST_F(RfTransportTest, ExpiredRequestIsDroppedWithoutTransmitting) {
+  Client client;
+  port.request_tx(&client, {});
+  port.requests.back().not_after_ms = time.millis() + 100;
+
+  time.advance(99);
+  transport.step(port);
+  transport.step(port);  // flush the completion
+  EXPECT_EQ(radio.sent.size(), 1u);  // admitted before its deadline
+  EXPECT_EQ(port.completions.size(), 1u);
+
+  port.request_tx(&client, {});
+  port.requests.back().not_after_ms = time.millis() + 50;
+  time.advance(51);  // expired while queued
+  transport.step(port);
+  EXPECT_EQ(radio.sent.size(), 1u);  // zero transmissions for the expired request
+  transport.step(port);
+  EXPECT_EQ(port.completions.size(), 1u);  // and no completion callback
+}
+
 TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   for (uint32_t attempt = 1; attempt <= 8; ++attempt) port.enqueue(attempt);
   transport.step(port);
