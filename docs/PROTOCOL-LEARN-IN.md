@@ -1,0 +1,193 @@
+# Elero Learn-In Protocol — Hardware-Validated Reference
+
+> **Status of claims.** Every statement is tagged:
+> **[HW]** = verified on real hardware (2026-11-29, receiver `0xe73438` "Speis",
+> Heltec WiFi LoRa 32 V4 / SX1262 gateway, firmware from PR #121 + AUTO_PAIR PoC,
+> captures in the session evidence log).
+> **[REF]** = from reference implementations/manuals only (eleropy @05058c5,
+> t-h-e/elero-hub-esphome @5b9964c, LumeroTel 2 manual), not observed by us.
+> **[?]** = unknown / not yet determined.
+>
+> Where [HW] and [REF] conflict, the conflict is stated explicitly.
+
+## 1. Actors and identities
+
+- A **link** is a `(transmitter_address, channel)` pair stored in the receiver.
+  A receiver accepts commands only from learned links and addresses its status
+  replies (`0xCA`) to the commanding identity. [HW]
+- The protocol has **no cryptographic authentication**: identity is the 24-bit
+  source address plus a counter-derived payload obfuscation that any sender can
+  compute. Any radio that knows a paired transmitter's address and channel can
+  issue commands as that transmitter. [HW] (we drove the blind as the physical
+  TempoTel, including STOP, without touching it)
+- **No rolling-counter replay protection** was observed on the tested receiver:
+  frames with counter 1 were accepted while the genuine transmitter's counter
+  was above 180. Counter values appear to be a *freshness/dedup aid at most* on
+  this model. [HW for this receiver; ? for other models]
+
+## 2. Programming standby (`0x6A` / `E1`)
+
+| Field | Value | Evidence |
+|---|---|---|
+| type / type2 / hop | `0x6A` / `0x10` / `0x05` | [HW] |
+| sys / channel | `0x01` / the **link channel of the identity being used** | [HW] |
+| src = bwd = fwd | address of a **currently paired** transmitter | [HW] |
+| num_dests / dest | `0x01` / 3-byte receiver address | [HW] |
+| prefix / command | `00 04` / `0xE1` (encrypted block, counter-dependent) | [HW] |
+
+- Accepted from any paired identity — including a **spoofed** one. This is the
+  cornerstone of hub-driven pairing: the hub opens standby *as the trained
+  physical remote*, then pairs under its own address. [HW]
+- The receiver answers standby with `0xCA` status frames (state `0x0D` STOPPED)
+  addressed to the commanding identity. [HW]
+- Equivalent physical action: hold UP+DOWN+P on a paired TempoTel/LumeroTel for
+  3 s. [REF]
+
+## 3. Pairing sequence (P1 → P2 → P3 → confirms)
+
+Sent under the **new** identity (the one being learned). Frame bytes are pinned
+in `tests/unit/test_learn_in_manager.cpp` against both the C++ and Python
+reference generators. [REF for layout, HW for acceptance/timing]
+
+| Step | type | prefix | Command / marker | Timing | Evidence |
+|---|---|---|---|---|---|
+| P1 | `0x70` | `00 03` | `0x80`, padded selector, block byte 5 = `0x02` | — | [HW] |
+| P2 | `0xF8` | `00 00` | zero block (no encryption on wire) | 2.1 s after P1 | [HW] |
+| P3 | `0x78` | `04 01` | `0x00`, block byte 5 = `0x02` | 0.5 s after P2 | [HW] |
+| Confirm UP | `0x78` | `00 01` | `0x20` | while jogging | [HW] |
+| Confirm DOWN | `0x78` | `00 01` | `0x40` | while jogging | [HW] |
+| Completion ack (Pdone) | `0x78` | `08 01` | `0x00` | on completion frame | [REF] — never triggered [HW], see §5 |
+
+### Confirm semantics
+
+- After P3 the receiver **jogs** (repeated short up/down bursts). [HW]
+- The receiver does **not** broadcast movement status during jogs; direction is
+  not observable over RF. [HW — zero status frames in all jog windows across 3 runs]
+- Working procedure: **alternate UP/DOWN confirms, ~1–1.5 s apart, roughly
+  2–3× each way**. Non-matching presses simply do not register; the blind
+  pauses briefly when one does. [REF procedure; HW: single DOWN+UP pair
+  insufficient (run 2), 3× alternating sufficed (run 3)]
+- The completion criterion that actually worked: **the new link answers a
+  command** (probe UP/STOP and watch for `0xCA` addressed to the new identity).
+  [HW] Matches the reference fallback: "if Stop works, the blind has been
+  trained successfully." [REF]
+
+## 4. The short phase-ack `0xD4` (new finding)
+
+Observed in all pairing sessions, ~0.1–0.3 s after P1 completes: [HW]
+
+```
+1a 03 d4 10 00 01 00 e7 34 38 e7 34 38 e7 34 38 01 81 a1 02 00 00 00 00 00 00 00 <rssi> <lqi|crc>
+```
+
+- Length `0x1A` — 3 bytes shorter than a full address envelope; there is **no
+  room for the 8-byte encrypted block**, and the tail (`01 81 a1 02 00×7`) is
+  **byte-identical across counters** (`0x03` and `0x12`), proving it is not
+  counter-encrypted. [HW]
+- src = bwd = fwd = receiver; channel = 0; num_dests = 1; the 3 bytes at the
+  destination offset read `81 a1 02` — meaning unknown. **[?]**
+- Interpretation: a programming-phase acknowledgment ("P1 received"). Telemetry
+  only. [HW for presence/timing; ? for exact semantics]
+- Both reference decoders would reject this frame as too short
+  (`len < 28 + dests_len`); our parser now accepts it as a blockless short form
+  (`encrypted_block == false`). [REF + HW]
+
+## 5. The completion `0xD4`
+
+- [REF]: type `0xD4`, one destination `00 00 00`; eleropy/t-h-e reply with
+  Pdone (`0x78` / prefix `08 01` / cmd `0x00`). Reference decoders require
+  length ≥ `0x1B`.
+- [HW]: **never observed** on the tested receiver, across three successful
+  pairings (each followed by functional control on the new link). Either this
+  receiver model completes silently, or the completion requires conditions we
+  did not meet. **[?]**
+- Consequence for implementations: do not gate success on the completion frame.
+  Treat "new link answers a probe command" as completion; treat the documented
+  `D4`/dest-`000000` as an optional confirmation when it does arrive.
+
+## 6. Link removal (`0x45` / `92 08`)
+
+| Field | Value | Evidence |
+|---|---|---|
+| type / type2 / hop | `0x45` / `0x10` / `0x00` | [HW] |
+| src = bwd = fwd | the identity **being removed** | [HW] |
+| channel / selector | the channel **being removed** (1-byte selector envelope) | [HW] |
+| prefix / command | `00 01` / `0x92 0x08` (block bytes 4-5) | [HW] |
+
+- **Identity-targeted, not receiver-targeted**: the frame carries no receiver
+  address. Every receiver in range drops its link matching
+  `(sender address, channel)`. [HW — the tested receiver dropped exactly the
+  new link; an unrelated link on a different address+channel was unaffected]
+- Fire-and-forget: the receiver sends **no acknowledgement**. [HW]
+- Verified removal experiment (2026-11-29): baseline probe answered → removal →
+  probe silence on the removed identity, while the same receiver kept answering
+  the untouched identity. [HW]
+
+## 7. Status replies (`0xCA`) and probing
+
+- Replies are addressed to the **commanding identity**: fwd/dest = the src of
+  the command that triggered them. [HW]
+- State byte at decoded payload index 6 (`0x0A` moving up, `0x0B` moving down,
+  `0x0D` stopped, ...). [HW — decoded captures match observed blind motion]
+- `CHECK` (`0x00`) did **not** elicit a reply from the tested receiver;
+  `UP`/`STOP` did. Use UP/STOP (or movement commands generally) as liveness
+  probes, not CHECK. [HW — CHECK silent in 4/4 probes; UP/STOP answered in
+  8/8 probes]
+- Note: decoded payloads always start with `00 00` — `msg_decode` consumes the
+  plaintext crypto-code bytes as the XOR keys for the rest of the block. [HW]
+
+## 8. Rolling counter policy
+
+- TX: per-step incrementing counter feeds the crypto code; receivers accept
+  any in-range value (no monotonic enforcement observed). [HW]
+- Practical implication: pairing/emulation does not require tracking the
+  physical remote's counter. A configurable seed (`remote_counter`) remains
+  available should other receiver models enforce monotonicity. **[?] for other
+  models**
+
+## 8a. Mesh relaying (observed in ambient traffic)
+
+Relays re-emit frames with the **same counter**, rewriting `bwd`/`fwd` to the
+previous/next hop and adding `0x10` to the hop byte per relay (observed:
+`0x0A` direct, `0x1A` one relay, `0x2A` two relays). Example captured chain:
+`src=0x4fca30` with `bwd/fwd = 803238→313238` (hop `0x1A`) then
+`313238→7e3238` (hop `0x2A`). [HW — ambient captures]
+
+Implication: validators that check `fwd` (e.g. the learn-in completion check)
+assume last-hop delivery; a relayed completion could carry a mesh neighbor's
+address in `fwd`. Not encountered on the test bench. **[?]**
+
+## 9. Reproducibility
+
+- Four pairing sessions were run. Session 1: standby accepted, sequence sent,
+  gateway crashed transiently before confirmation completed. Session 2: full
+  sequence, one confirm per direction, no completion, not functionally verified.
+  Sessions 3 and 4: alternating confirms (3× each way) followed by functional
+  verification — **new link answered UP/STOP probes in 2/2 verifications**.
+  No transmission-side failure was observed in any session. [HW]
+- Probe reliability: UP/STOP on a live link elicited a status reply in 9/9
+  probes; CHECK elicited none in 4/4. [HW]
+- Removal: 1/1, with controlled before/after probes (baseline answer → post-
+  removal silence on the removed identity, liveness on the untouched identity).
+  [HW]
+- All frames, timings and replies are captured with UTC timestamps in the
+  session evidence log; unit fixtures pin the exact wire bytes of every
+  transmitted step and both observed `0xD4` forms (595 tests,
+  `tests/unit/test_learn_in_manager.cpp`, `tests/unit/test_parse_roundtrip.cpp`).
+
+## 10. Decode coverage
+
+Across 168 captured frames during the bench session: only types `0x6A`,
+`0xCA`, `0xD4` appeared; zero parser rejections; zero CRC failures. The only
+previously-undecodable frames were the two short `0xD4` phase acks, now
+parsed (and validated on-device after the fix). [HW]
+
+## 11. Open questions
+
+1. Meaning of the phase-ack tail `81 a1 02`. **[?]**
+2. Whether/when the completion `0xD4` (dest `000000`) is emitted — other
+   receiver models or a physical-remote-led procedure may produce it. **[?]**
+3. Counter monotonicity enforcement on other receiver generations. **[?]**
+4. Whether confirms must match the instantaneous jog phase on receivers other
+   than the tested model ("confirm within 1 s" is documented for TempoTel 2).
+   [REF — untested by us at that strictness]
