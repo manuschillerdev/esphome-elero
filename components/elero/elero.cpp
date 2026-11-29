@@ -357,7 +357,10 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   }
 #endif
 
-  if (pkt.type == 0xd4) this->learn_in_.on_receiver_frame({pkt.raw, pkt.raw_len});
+  // 0xD4: completion frames; 0xCA: probe replies (functional completion proof
+  // on receivers that never send 0xD4). Cheap early-out when no session runs.
+  if ((pkt.type == 0xd4 || pkt.type == 0xca) && this->learn_in_.is_active())
+    this->learn_in_.on_receiver_frame({pkt.raw, pkt.raw_len});
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {

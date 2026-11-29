@@ -18,6 +18,7 @@ const char *learn_in_state_str(LearnInState state) {
     case LearnInState::TRAIN_P2: return "train_p2";
     case LearnInState::TRAIN_P3: return "train_p3";
     case LearnInState::WATCH_MOVEMENT: return "watch_movement";
+    case LearnInState::PROBING: return "probing";
     case LearnInState::TRAIN_UP: return "train_up";
     case LearnInState::TRAIN_DOWN: return "train_down";
     case LearnInState::ACKNOWLEDGING: return "acknowledging";
@@ -97,6 +98,8 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   packets_per_step_ = request.packets;
   session_start_ms_ = get_time_provider().millis();
   session_timeout_ms_ = request.session_timeout_ms;
+  session_deadline_ms_.store(session_start_ms_ + session_timeout_ms_, std::memory_order_relaxed);
+  probe_sent_ = false;
   switch (mode_) {
     case LearnInMode::POWER_CYCLE:
       command_.payload[1] = packet::button::SINGLE_PAYLOAD_2;
@@ -222,7 +225,26 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
   const bool from_receiver = raw.size() >= pkt_offset::SRC_ADDR + ADDR_SIZE &&
                              raw[pkt_offset::TYPE] == 0xd4 &&
                              extract_addr(&raw[pkt_offset::SRC_ADDR]) == receiver();
-  if (!direction && phase != LearnInState::WATCH_MOVEMENT) {
+  // Probe-based completion: once a probe went out and both directions are
+  // confirmed, a status reply addressed to the gateway identity proves the
+  // receiver learned the link. The receiver's reply channel is its own, so
+  // it is intentionally not checked. (Bench receiver never sends 0xD4.)
+  const bool probe_reply = probe_sent_ && confirmed_directions_ == 3 &&
+                           raw.size() >= pkt_offset::FIRST_DEST + ADDR_SIZE + CC1101_APPEND_SIZE &&
+                           raw.size() == static_cast<size_t>(raw[0]) + PACKET_TOTAL_OVERHEAD &&
+                           (raw.back() & cc1101_status::CRC_OK_BIT) &&
+                           raw[pkt_offset::TYPE] == packet::msg_type::STATUS &&
+                           extract_addr(&raw[pkt_offset::SRC_ADDR]) == receiver() &&
+                           extract_addr(&raw[pkt_offset::FWD_ADDR]) == src_addr();
+  if (probe_reply) {
+    ESP_LOGI(TAG, "New link answered probe; pairing complete");
+    receiver_answered_ = true;
+    if (!is_busy()) begin_training_step_(LearnInState::ACKNOWLEDGING);
+    return;
+  }
+  // A completion 0xD4 is accepted while watching, during a direction step, or
+  // while probing (latched until the step finishes).
+  if (!direction && phase != LearnInState::WATCH_MOVEMENT && phase != LearnInState::PROBING) {
     // Phase acknowledgements (short, blockless D4) during P1..P3: telemetry only.
     if (from_receiver)
       ESP_LOGI(TAG, "Programming ack from receiver state=%s len=%u", learn_in_state_str(phase),
@@ -231,7 +253,9 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
   }
   const uint8_t pending = phase == LearnInState::TRAIN_UP ? 1 : phase == LearnInState::TRAIN_DOWN ? 2 : 0;
   const auto *step = std::get_if<Sending>(&state_);
-  if (direction && step && step->next_attempt_ms && step->sent_packets == 0) return;
+  // Ignore frames a not-yet-transmitted direction cannot have caused — unless
+  // both directions are already confirmed; then this may be the completion.
+  if (direction && confirmed_directions_ != 3 && step && step->next_attempt_ms && step->sent_packets == 0) return;
   if ((confirmed_directions_ | pending) != 3 || raw.size() < pkt_offset::FIRST_DEST + ADDR_SIZE + CC1101_APPEND_SIZE ||
       raw.size() != static_cast<size_t>(raw[0]) + PACKET_TOTAL_OVERHEAD ||
       !(raw.back() & cc1101_status::CRC_OK_BIT) || raw[pkt_offset::TYPE] != 0xd4 ||
@@ -247,18 +271,36 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
   }
 
   receiver_answered_ = true;
-  if (!direction) begin_training_step_(LearnInState::ACKNOWLEDGING);
+  if (!direction && phase != LearnInState::PROBING) begin_training_step_(LearnInState::ACKNOWLEDGING);
 }
 
 void LearnInManager::cancel() {
-  if (state() == LearnInState::IDLE) return;
+  // Only active sessions can be cancelled; a terminal result (ack_sent,
+  // removal_sent, ...) is a record of what was transmitted and must survive.
+  if (!is_active()) return;
   finish_(LearnInState::CANCELLED);
   ESP_LOGI(TAG, "Learn-in session cancelled");
 }
 
 void LearnInManager::finish_(LearnInState state) {
   invalidate_tx_attempt();
+  session_deadline_ms_.store(0, std::memory_order_relaxed);
   state_ = state;
+}
+
+void LearnInManager::begin_probe_() {
+  std::fill(std::begin(command_.payload), std::end(command_.payload), 0);
+  command_.counter = next_training_counter_;
+  next_training_counter_ = next_training_counter_ >= packet::limits::COUNTER_MAX ? 1 : next_training_counter_ + 1;
+  // Same frame shape as a normal targeted gateway command (bench-proven).
+  command_.type = packet::msg_type::COMMAND;
+  command_.type2 = packet::defaults::TYPE2;
+  command_.hop = packet::defaults::HOP;
+  command_.payload[1] = packet::defaults::PAYLOAD_2;
+  command_.payload[4] = packet::command::STOP;
+  command_.programming_layout = ProgrammingLayout::STANDARD;
+  state_ = Sending{LearnInState::PROBING, LearnInState::WATCH_MOVEMENT, get_time_provider().millis()};
+  ESP_LOGI(TAG, "Probing new link with STOP src=0x%06" PRIx32 " ch=%u", command_.src_addr, command_.channel);
 }
 
 bool LearnInManager::time_reached_(uint32_t now, uint32_t deadline) {
@@ -294,13 +336,29 @@ void LearnInManager::on_tx_complete(bool success) {
     else if (next == LearnInState::TRAIN_P3) begin_training_step_(next, 500);
     else if (next == LearnInState::WATCH_MOVEMENT && receiver_answered_)
       begin_training_step_(LearnInState::ACKNOWLEDGING);
-    else finish_(next);
+    else if (step->phase == LearnInState::PROBING) {
+      probe_sent_ = true;
+      finish_(next);
+    } else if (next == LearnInState::WATCH_MOVEMENT && confirmed_directions_ == 3 &&
+               (mode_ == LearnInMode::TRAIN || mode_ == LearnInMode::AUTO_PAIR)) {
+      // Both directions are confirmed and no completion frame was latched.
+      // Probe the new link: receivers that never send a 0xD4 still answer a
+      // command from a learned link, which is the functional completion proof.
+      begin_probe_();
+    } else finish_(next);
     ESP_LOGI(TAG, "Learn-in step complete cmd=0x%02x -> state=%s",
              command_.payload[4], learn_in_state_str(state()));
     return;
   }
 
   if (++step->retries > packet::limits::SEND_RETRIES) {
+    // A latched completion outweighs redundant repeat failures: the receiver
+    // already confirmed, so acknowledge it instead of failing the session.
+    if (receiver_answered_) {
+      ESP_LOGI(TAG, "Direction repeats failed but receiver already answered; acknowledging");
+      begin_training_step_(LearnInState::ACKNOWLEDGING);
+      return;
+    }
     ESP_LOGE(TAG, "Learn-in failed in state=%s cmd=0x%02x",
              learn_in_state_str(step->phase), command_.payload[4]);
     finish_(LearnInState::FAILED);

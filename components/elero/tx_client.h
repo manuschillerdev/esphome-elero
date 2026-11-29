@@ -35,7 +35,9 @@ class TxClient {
   /// Begin, invalidate and deliver on Core 1. Clients must outlive queued work.
   uint32_t begin_tx_attempt() { return ++this->tx_attempt_; }
   void invalidate_tx_attempt() { ++this->tx_attempt_; }
-  bool is_current_tx_attempt(uint32_t attempt) const { return this->tx_attempt_.load() == attempt; }
+  /// Also consulted by the radio task before starting a queued request, so
+  /// clients can veto expired work here (e.g. a session past its deadline).
+  virtual bool is_current_tx_attempt(uint32_t attempt) const { return this->tx_attempt_.load() == attempt; }
   void complete_tx_attempt(uint32_t attempt, bool success) {
     if (!this->is_current_tx_attempt(attempt)) return;
     this->invalidate_tx_attempt();  // Consume before invoking a reentrant callback.

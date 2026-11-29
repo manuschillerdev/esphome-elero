@@ -69,6 +69,7 @@ enum class LearnInState : uint8_t {
   WATCH_MOVEMENT,
   TRAIN_UP,
   TRAIN_DOWN,
+  PROBING,
   ACKNOWLEDGING,
   ACK_SENT,
   REMOVING_LINK,
@@ -116,6 +117,16 @@ class LearnInManager : public TxClient {
 
   void on_tx_complete(bool success) override;
 
+  /// Vetoes queued work once the session deadline has passed, even if the
+  /// radio task picks the request up before the main loop reports the timeout.
+  bool is_current_tx_attempt(uint32_t attempt) const override {
+    const uint32_t deadline = session_deadline_ms_.load(std::memory_order_relaxed);
+    if (deadline != 0 &&
+        static_cast<int32_t>(get_time_provider().millis() - deadline) >= 0)
+      return false;
+    return TxClient::is_current_tx_attempt(attempt);
+  }
+
   [[nodiscard]] LearnInState state() const;
   [[nodiscard]] bool is_active() const;
   [[nodiscard]] bool is_busy() const { return std::holds_alternative<Sending>(state_); }
@@ -136,7 +147,13 @@ class LearnInManager : public TxClient {
   void begin_step_(uint8_t command, LearnInState phase, LearnInState on_success);
   void finish_(LearnInState state);
   void begin_training_step_(LearnInState phase, uint32_t delay_ms = 0);
+  /// Probe completion: a STOP from the new link. A status reply addressed to
+  /// the gateway proves the receiver learned the link (some receivers never
+  /// send the documented 0xD4 completion frame).
+  void begin_probe_();
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
+  std::atomic<uint32_t> session_deadline_ms_{0};  ///< 0 = no deadline; read by the radio task
+  bool probe_sent_{false};
   uint32_t hub_src_addr_{0};   // AUTO_PAIR: pairing identity used after standby.
   uint8_t hub_channel_{0};
   uint8_t next_training_counter_{1};
