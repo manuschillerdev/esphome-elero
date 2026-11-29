@@ -6,6 +6,10 @@ namespace esphome::elero {
 
 static const char *const TAG = "elero.learn_in";
 
+// Delay between the emulated standby frame and P1 so the receiver can enter
+// programming standby before the pairing sequence starts.
+static constexpr uint32_t AUTO_PAIR_STANDBY_DELAY_MS = 1000;
+
 const char *learn_in_state_str(LearnInState state) {
   switch (state) {
     case LearnInState::OPENING_STANDBY: return "opening_standby";
@@ -73,6 +77,12 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
 
   if (request.mode != LearnInMode::POWER_CYCLE &&
       (request.receiver == 0 || request.receiver > 0xffffff || request.src_addr > 0xffffff)) return false;
+  if (request.mode == LearnInMode::AUTO_PAIR &&
+      (request.remote_addr == 0 || request.remote_addr > 0xffffff || request.remote_addr == request.src_addr ||
+       request.remote_channel == 0)) {
+    ESP_LOGW(TAG, "Auto-pair start rejected: trained transmitter address/channel invalid");
+    return false;
+  }
 
   command_ = {};
   mode_ = request.mode;
@@ -82,6 +92,8 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   command_.counter = 1;
   command_.src_addr = request.src_addr;
   command_.channel = request.channel;
+  hub_src_addr_ = request.src_addr;
+  hub_channel_ = request.channel;
   packets_per_step_ = request.packets;
   session_start_ms_ = get_time_provider().millis();
   session_timeout_ms_ = request.session_timeout_ms;
@@ -91,6 +103,14 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
       begin_step_(packet::command::PROGRAM, LearnInState::PROGRAMMING, LearnInState::WAIT_UP);
       break;
     case LearnInMode::OPEN_STANDBY: begin_training_step_(LearnInState::OPENING_STANDBY); break;
+    case LearnInMode::AUTO_PAIR:
+      // Open standby with the trained transmitter's identity, then swap back
+      // to the gateway identity for the pairing sequence (see on_tx_complete).
+      command_.src_addr = request.remote_addr;
+      command_.channel = request.remote_channel;
+      next_training_counter_ = request.remote_counter == 0 ? 1 : request.remote_counter;
+      begin_training_step_(LearnInState::OPENING_STANDBY);
+      break;
     case LearnInMode::TRAIN: begin_training_step_(LearnInState::TRAIN_P1); break;
     case LearnInMode::REMOVE_LINK: begin_training_step_(LearnInState::REMOVING_LINK); break;
   }
@@ -198,7 +218,17 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
   // A D4 can arrive before the final TX repeat completes. Latch it in that step.
   const auto phase = state();
   const bool direction = phase == LearnInState::TRAIN_UP || phase == LearnInState::TRAIN_DOWN;
-  if (mode_ != LearnInMode::TRAIN || (!direction && phase != LearnInState::WATCH_MOVEMENT)) return;
+  if (mode_ != LearnInMode::TRAIN && mode_ != LearnInMode::AUTO_PAIR) return;
+  const bool from_receiver = raw.size() >= pkt_offset::SRC_ADDR + ADDR_SIZE &&
+                             raw[pkt_offset::TYPE] == 0xd4 &&
+                             extract_addr(&raw[pkt_offset::SRC_ADDR]) == receiver();
+  if (!direction && phase != LearnInState::WATCH_MOVEMENT) {
+    // Phase acknowledgements (short, blockless D4) during P1..P3: telemetry only.
+    if (from_receiver)
+      ESP_LOGI(TAG, "Programming ack from receiver state=%s len=%u", learn_in_state_str(phase),
+               static_cast<unsigned>(raw.size()));
+    return;
+  }
   const uint8_t pending = phase == LearnInState::TRAIN_UP ? 1 : phase == LearnInState::TRAIN_DOWN ? 2 : 0;
   const auto *step = std::get_if<Sending>(&state_);
   if (direction && step && step->next_attempt_ms && step->sent_packets == 0) return;
@@ -206,7 +236,15 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
       raw.size() != static_cast<size_t>(raw[0]) + PACKET_TOTAL_OVERHEAD ||
       !(raw.back() & cc1101_status::CRC_OK_BIT) || raw[pkt_offset::TYPE] != 0xd4 ||
       raw[pkt_offset::CHANNEL] != channel() || extract_addr(&raw[pkt_offset::SRC_ADDR]) != receiver() ||
-      extract_addr(&raw[pkt_offset::FWD_ADDR]) != src_addr() || raw[pkt_offset::NUM_DESTS] != 1 || extract_addr(&raw[pkt_offset::FIRST_DEST]) != 0) return;
+      extract_addr(&raw[pkt_offset::FWD_ADDR]) != src_addr() || raw[pkt_offset::NUM_DESTS] != 1 || extract_addr(&raw[pkt_offset::FIRST_DEST]) != 0) {
+    if (from_receiver)
+      ESP_LOGD(TAG,
+               "D4 not a completion: dirs=%u pending=%u len=%u ch=%u fwd=0x%06" PRIx32 " dests=%u dst=0x%06" PRIx32,
+               confirmed_directions_, pending, static_cast<unsigned>(raw.size()), raw[pkt_offset::CHANNEL],
+               extract_addr(&raw[pkt_offset::FWD_ADDR]), raw[pkt_offset::NUM_DESTS],
+               extract_addr(&raw[pkt_offset::FIRST_DEST]));
+    return;
+  }
 
   receiver_answered_ = true;
   if (!direction) begin_training_step_(LearnInState::ACKNOWLEDGING);
@@ -244,7 +282,15 @@ void LearnInManager::on_tx_complete(bool success) {
     const auto next = step->on_success;
     if (step->phase == LearnInState::TRAIN_UP) confirmed_directions_ |= 1;
     if (step->phase == LearnInState::TRAIN_DOWN) confirmed_directions_ |= 2;
-    if (next == LearnInState::TRAIN_P2) begin_training_step_(next, 2100);
+    if (step->phase == LearnInState::OPENING_STANDBY && mode_ == LearnInMode::AUTO_PAIR) {
+      // Standby was accepted under the trained transmitter's identity.
+      // Continue pairing under the gateway identity.
+      ESP_LOGI(TAG, "Standby sent as trained transmitter 0x%06" PRIx32 " ch=%u, pairing as 0x%06" PRIx32 " ch=%u",
+               command_.src_addr, command_.channel, hub_src_addr_, hub_channel_);
+      command_.src_addr = hub_src_addr_;
+      command_.channel = hub_channel_;
+      begin_training_step_(LearnInState::TRAIN_P1, AUTO_PAIR_STANDBY_DELAY_MS);
+    } else if (next == LearnInState::TRAIN_P2) begin_training_step_(next, 2100);
     else if (next == LearnInState::TRAIN_P3) begin_training_step_(next, 500);
     else if (next == LearnInState::WATCH_MOVEMENT && receiver_answered_)
       begin_training_step_(LearnInState::ACKNOWLEDGING);

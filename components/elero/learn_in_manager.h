@@ -34,7 +34,7 @@ namespace esphome::elero {
 
 class Elero;
 
-enum class LearnInMode : uint8_t { POWER_CYCLE, OPEN_STANDBY, TRAIN, REMOVE_LINK };
+enum class LearnInMode : uint8_t { POWER_CYCLE, OPEN_STANDBY, TRAIN, REMOVE_LINK, AUTO_PAIR };
 
 struct LearnInStartRequest {
   uint32_t src_addr{0};
@@ -43,6 +43,11 @@ struct LearnInStartRequest {
   uint32_t session_timeout_ms{300000};
   LearnInMode mode{LearnInMode::POWER_CYCLE};
   uint32_t receiver{0};
+  // AUTO_PAIR: open standby by emulating this trained hand transmitter,
+  // then pair src_addr/channel as usual.
+  uint32_t remote_addr{0};
+  uint8_t remote_channel{0};
+  uint8_t remote_counter{0};  // Counter seed for the emulated frame; 0 starts at 1.
 };
 
 enum class LearnInState : uint8_t {
@@ -132,6 +137,8 @@ class LearnInManager : public TxClient {
   void finish_(LearnInState state);
   void begin_training_step_(LearnInState phase, uint32_t delay_ms = 0);
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
+  uint32_t hub_src_addr_{0};   // AUTO_PAIR: pairing identity used after standby.
+  uint8_t hub_channel_{0};
   uint8_t next_training_counter_{1};
   uint8_t confirmed_directions_{0};
   bool receiver_answered_{false};

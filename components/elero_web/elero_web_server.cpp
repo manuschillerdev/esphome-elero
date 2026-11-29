@@ -482,7 +482,7 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
 
       // Route through registry for known devices (non-blocking, coordinated TX)
       auto *registry = this->parent_->get_registry();
-      if (registry != nullptr) {
+      if (registry != nullptr && !root["force_raw"].as<bool>()) {
         Device *dev = registry->find(dst_addr);
         if (dev != nullptr) {
           if (!this->dispatch_device_command_(*dev, raw_command)) {
@@ -692,6 +692,7 @@ std::string EleroWebServer::build_learn_in_state_json_() const {
         case LearnInMode::OPEN_STANDBY: root["mode"] = "open_standby"; break;
         case LearnInMode::TRAIN: root["mode"] = "train"; break;
         case LearnInMode::REMOVE_LINK: root["mode"] = "remove_link"; break;
+        case LearnInMode::AUTO_PAIR: root["mode"] = "auto_pair"; break;
         default: break;
       }
     }

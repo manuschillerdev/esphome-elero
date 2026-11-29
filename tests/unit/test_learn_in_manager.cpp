@@ -82,6 +82,21 @@ class LearnInManagerTest : public ::testing::Test {
     }
   }
 
+  bool start_auto_pair(uint8_t remote_counter = 0) {
+    JsonDocument json;
+    auto root = json.to<JsonObject>();
+    root["type"] = "learn_in_start";
+    root["mode"] = "auto_pair";
+    root["channel"] = 1;
+    root["receiver_address"] = "0x040506";
+    root["remote_address"] = "0x0a0b0c";
+    root["remote_channel"] = 2;
+    if (remote_counter != 0) root["remote_counter"] = remote_counter;
+    LearnInStartRequest request{0x010203, 1};
+    const auto saved = [](uint32_t, uint32_t, uint8_t) { return false; };
+    return !parse_training_request(root, 0x010203, saved, request) && manager_.start(request);
+  }
+
   void start_training(bool after_standby = false) {
     ASSERT_TRUE(start_web("train"));
     transmit(after_standby ? "1d02701000010101020301020301020301010000000383abdf5079afd3cd"
@@ -148,6 +163,122 @@ TEST_F(LearnInManagerTest, StandbyPairAndRemoveGatewayChannel) {
   ASSERT_TRUE(start_web("remove_link", true));
   transmit("1b084510000101010203010203010203010100017cef15298443fcc9");
   EXPECT_EQ(manager_.state(), LearnInState::REMOVAL_SENT);
+}
+
+TEST_F(LearnInManagerTest, AutoPairEmulatesRemoteThenTrainsGateway) {
+  ASSERT_TRUE(start_auto_pair());
+  // Standby frame carries the trained transmitter's identity (0x0a0b0c, ch 2).
+  // The encrypted block matches the open_standby fixture: the block depends
+  // only on the counter (1) and the command (0xE1), not on the addresses.
+  transmit("1d016a100501020a0b0c0a0b0c0a0b0c01040506000454f42fbc6cdea4b2");
+
+  // P1 starts 1 s after standby, now under the gateway identity (0x010203,
+  // ch 1, counter 2) — identical to the after-standby training fixtures.
+  mock_time_.advance(999);
+  manager_.loop(&hub_);
+  ASSERT_EQ(hub_.client, nullptr);
+  mock_time_.advance(1);
+  transmit("1d02701000010101020301020301020301010000000383abdf5079afd3cd");
+  mock_time_.advance(2099);
+  manager_.loop(&hub_);
+  ASSERT_EQ(hub_.client, nullptr);
+  mock_time_.advance(1);
+  transmit("1d03f8100001010102030102030102030104050600000000000000000000");
+  mock_time_.advance(499);
+  manager_.loop(&hub_);
+  ASSERT_EQ(hub_.client, nullptr);
+  mock_time_.advance(1);
+  transmit("1d047810000101010203010203010203010405060401dac895e3facd866f");
+  EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+
+  ASSERT_TRUE(manager_.confirm_down());
+  transmit("1d057810000101010203010203010203010405060001aa821504aa7266be");
+  ASSERT_TRUE(manager_.confirm_up());
+  transmit("1d067810000101010203010203010203010405060001f05d971bd06d7b67");
+
+  // A completion frame addressed to the emulated transmitter must be ignored.
+  std::array<uint8_t, 30> reply{};
+  reply[0] = 27;
+  reply[packet::pkt_offset::TYPE] = 0xd4;
+  reply[packet::pkt_offset::CHANNEL] = 1;
+  packet::write_addr(reply.data() + packet::pkt_offset::SRC_ADDR, 0x040506);
+  packet::write_addr(reply.data() + packet::pkt_offset::FWD_ADDR, 0x0a0b0c);
+  reply[packet::pkt_offset::NUM_DESTS] = 1;
+  reply.back() = packet::cc1101_status::CRC_OK_BIT;
+  manager_.on_receiver_frame(reply);
+  EXPECT_EQ(manager_.state(), LearnInState::WATCH_MOVEMENT);
+
+  // Forwarded to the gateway address it triggers the acknowledgement.
+  packet::write_addr(reply.data() + packet::pkt_offset::FWD_ADDR, 0x010203);
+  manager_.on_receiver_frame(reply);
+  transmit("1d07781000010101020301020301020301040506080140b1e796c0f14b95");
+  EXPECT_EQ(manager_.state(), LearnInState::ACK_SENT);
+  EXPECT_FALSE(manager_.is_active());
+}
+
+TEST_F(LearnInManagerTest, AutoPairValidatesRemoteFields) {
+  JsonDocument json;
+  auto root = json.to<JsonObject>();
+  root["mode"] = "auto_pair";
+  root["channel"] = 1;
+  root["receiver_address"] = "0x040506";
+  LearnInStartRequest request{0x010203, 1};
+  const auto saved = [](uint32_t, uint32_t, uint8_t) { return false; };
+
+  EXPECT_NE(parse_training_request(root, 0x010203, saved, request), nullptr);  // no remote address
+  root["remote_address"] = "0x010203";  // the gateway's own address
+  root["remote_channel"] = 2;
+  EXPECT_NE(parse_training_request(root, 0x010203, saved, request), nullptr);
+  root["remote_address"] = "0x0a0b0c";
+  root["remote_channel"] = 0;
+  EXPECT_NE(parse_training_request(root, 0x010203, saved, request), nullptr);
+
+  // The manager itself rejects a missing trained transmitter identity.
+  LearnInStartRequest direct{0x010203, 1};
+  direct.mode = LearnInMode::AUTO_PAIR;
+  direct.receiver = 0x040506;
+  EXPECT_FALSE(manager_.start(direct));
+}
+
+TEST_F(LearnInManagerTest, AutoPairRemoteCounterSeed) {
+  ASSERT_TRUE(start_auto_pair(7));
+  manager_.loop(&hub_);
+  ASSERT_NE(hub_.client, nullptr);
+  EXPECT_EQ(hub_.last_cmd.counter, 7);
+  EXPECT_EQ(hub_.last_cmd.src_addr, 0x0a0b0cu);
+  EXPECT_EQ(hub_.last_cmd.channel, 2);
+}
+
+TEST_F(LearnInManagerTest, RemoveLinkAllowsUnsavedLinkWhenExplicitlyConfirmed) {
+  JsonDocument json;
+  auto root = json.to<JsonObject>();
+  root["mode"] = "remove_link";
+  root["channel"] = 1;
+  root["receiver_address"] = "0x040506";
+  root["confirm_all_receivers"] = true;
+  const auto no_saved_link = [](uint32_t, uint32_t, uint8_t) { return false; };
+
+  LearnInStartRequest request{0x010203, 1};
+  // Unsaved link rejected without the explicit escape hatch.
+  EXPECT_NE(parse_training_request(root, 0x010203, no_saved_link, request), nullptr);
+  root["allow_unsaved_link"] = true;
+  EXPECT_EQ(parse_training_request(root, 0x010203, no_saved_link, request), nullptr);
+  EXPECT_EQ(request.mode, LearnInMode::REMOVE_LINK);
+}
+
+TEST_F(LearnInManagerTest, ShortPhaseAckDoesNotDisturbTraining) {
+  ASSERT_TRUE(start_web("train"));
+  transmit("1d01701000010101020301020301020301010000000354f4aebc6cd5a492");  // P1
+  EXPECT_EQ(manager_.state(), LearnInState::TRAIN_P2);
+  // Short phase ack (captured shape, src adjusted to our receiver) arrives before P2.
+  const uint8_t ack[] = {0x1a, 0x03, 0xd4, 0x10, 0x00, 0x01, 0x00, 0x04, 0x05, 0x06,
+                         0x04, 0x05, 0x06, 0x04, 0x05, 0x06, 0x01, 0x81, 0xa1, 0x02,
+                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x80};
+  manager_.on_receiver_frame(ack);
+  EXPECT_EQ(manager_.state(), LearnInState::TRAIN_P2);
+  mock_time_.advance(2100);
+  transmit("1d02f8100001010102030102030102030104050600000000000000000000");  // P2 on schedule
+  EXPECT_EQ(manager_.state(), LearnInState::TRAIN_P3);
 }
 
 TEST_F(LearnInManagerTest, MissingReplyTimesOutAndCancelStopsScheduledTraining) {
