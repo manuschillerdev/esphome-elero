@@ -606,7 +606,36 @@ TEST_F(LearnInManagerTest, FullLearnInFlowCompletes) {
     hub_.complete(true);
     mock_time_.advance(packet::button::INTER_PACKET_MS);
   }
+  // First enrollment is verified before it completes: probe the new channel.
+  transmit_step(packet::msg_type::BUTTON, packet::command::STOP, 0, packet::button::SINGLE_PAYLOAD_2, 4);
+  EXPECT_EQ(manager_.state(), LearnInState::VERIFYING);
+  // The fresh link answers; the manager learns the receiver address from it.
+  manager_.on_receiver_frame(make_status_reply(0x112233, 0x17A753));
   EXPECT_EQ(manager_.state(), LearnInState::COMPLETE);
+  EXPECT_EQ(manager_.learned_receiver(), 0x112233u);
+}
+
+TEST_F(LearnInManagerTest, PowerCycleProbeSilenceFailsHonestly) {
+  ASSERT_TRUE(manager_.start({0x17A753, 5}));
+  transmit_step(packet::msg_type::PROGRAM, packet::command::PROGRAM, 0, packet::button::SINGLE_PAYLOAD_2, 1);
+  ASSERT_TRUE(manager_.confirm_up());
+  transmit_step(packet::msg_type::BUTTON, packet::command::UP, 0, packet::button::SINGLE_PAYLOAD_2, 2);
+  ASSERT_TRUE(manager_.confirm_down());
+  transmit_step(packet::msg_type::BUTTON, packet::command::DOWN, 0, packet::button::SINGLE_PAYLOAD_2, 3);
+  transmit_step(packet::msg_type::BUTTON, packet::command::STOP, 0, packet::button::SINGLE_PAYLOAD_2, 4);
+  EXPECT_EQ(manager_.state(), LearnInState::VERIFYING);
+  mock_time_.advance(5000);
+  manager_.loop(&hub_);
+  EXPECT_EQ(manager_.state(), LearnInState::FAILED);  // no false COMPLETE on silence
+}
+
+TEST_F(LearnInManagerTest, PowerCycleIgnoresReplyBeforeProbe) {
+  ASSERT_TRUE(manager_.start({0x17A753, 5}));
+  manager_.loop(&hub_);
+  hub_.complete(true);
+  manager_.on_receiver_frame(make_status_reply(0x112233, 0x17A753));
+  EXPECT_EQ(manager_.state(), LearnInState::PROGRAMMING);
+  EXPECT_EQ(manager_.learned_receiver(), 0u);
 }
 
 TEST_F(LearnInManagerTest, ConfirmOrderIsEnforced) {

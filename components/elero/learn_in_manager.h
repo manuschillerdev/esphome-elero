@@ -70,6 +70,7 @@ enum class LearnInState : uint8_t {
   TRAIN_UP,
   TRAIN_DOWN,
   PROBING,
+  VERIFYING,
   ACKNOWLEDGING,
   ACK_SENT,
   REMOVING_LINK,
@@ -101,6 +102,11 @@ class LearnInManager : public TxClient {
       ESP_LOGW("elero.learn_in", "Learn-in session timed out");
       return;
     }
+    if (state() == LearnInState::VERIFYING && time_reached_(now, verify_deadline_ms_)) {
+      ESP_LOGW("elero.learn_in", "Learn-in probe got no reply from the new link");
+      finish_(LearnInState::FAILED);
+      return;
+    }
 
     auto *step = std::get_if<Sending>(&state_);
     if (step == nullptr || !step->next_attempt_ms ||
@@ -129,6 +135,8 @@ class LearnInManager : public TxClient {
 
   [[nodiscard]] LearnInState state() const;
   [[nodiscard]] bool is_active() const;
+  /// POWER_CYCLE only: receiver address learned from its probe reply.
+  [[nodiscard]] uint32_t learned_receiver() const { return learned_receiver_; }
   [[nodiscard]] bool is_busy() const { return std::holds_alternative<Sending>(state_); }
   [[nodiscard]] uint32_t src_addr() const { return command_.src_addr; }
   [[nodiscard]] uint8_t channel() const { return command_.channel; }
@@ -154,6 +162,8 @@ class LearnInManager : public TxClient {
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
   std::atomic<uint32_t> session_deadline_ms_{0};  ///< 0 = no deadline; read by the radio task
   bool probe_sent_{false};
+  uint32_t learned_receiver_{0};
+  uint32_t verify_deadline_ms_{0};  ///< POWER_CYCLE: give up on the probe reply
   uint32_t hub_src_addr_{0};   // AUTO_PAIR: pairing identity used after standby.
   uint8_t hub_channel_{0};
   uint8_t next_training_counter_{1};

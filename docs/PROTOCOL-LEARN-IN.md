@@ -93,6 +93,33 @@ flowchart TD
   was above 180. Counter values appear to be a *freshness/dedup aid at most* on
   this model. [HW for this receiver; ? for other models]
 
+## 1a. Receiver lifecycle coverage
+
+| Receiver state | Entry into programming | Flow | Status |
+|---|---|---|---|
+| Has a trained remote | Emulated standby (`6A`/`E1` as the remote) | `AUTO_PAIR` | [HW] verified 2026-11-29 |
+| Already linked to the hub | Hub-identity standby | `OPEN_STANDBY` + `TRAIN` | [HW] standby acceptance observed |
+| Virgin (no links) | **Mains power-cycle** (or P button on the unit) | `POWER_CYCLE` | unit-tested only — **not hardware-verified** |
+
+A virgin receiver has no paired transmitter to emulate, so standby cannot be
+opened over RF — by design, initial enrollment requires physical access (mains
+cycle or the receiver's P button). This physical gate is the protocol's entire
+enrollment security boundary. [REF]
+
+## 1b. First enrollment (`POWER_CYCLE`)
+
+After the power-cycle programming window opens, the hub registers with its own
+identity: P (`0x70`/`0x80`, new channel), then jog confirms UP (`0x44`/`0x20`)
+and DOWN (`0x44`/`0x40`). [REF + prior unit fixtures]
+
+The manager then verifies before reporting success: it probes the fresh channel
+with a selector-envelope STOP (`0x44`, since the receiver address is unknown),
+treats a `0xCA` reply addressed to the gateway as completion, and **learns the
+receiver address from the reply's src** (`learned_receiver`). Silence within 5 s
+yields `failed`, never a false `complete`. Unit-tested; **not yet
+hardware-verified**. Whether receivers answer selector-envelope commands with
+`fwd = transmitter` is assumed from the `0x6A` behavior. **[?]**
+
 ## 2. Programming standby (`0x6A` / `E1`)
 
 | Field | Value | Evidence |
