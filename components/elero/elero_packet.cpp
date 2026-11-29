@@ -171,7 +171,22 @@ ParseResult parse_packet(const uint8_t* raw, size_t raw_len) {
   const size_t block = pkt_offset::FIRST_DEST + r.dests_len + PREFIX_SIZE;
   const size_t tail = block + COMMAND_BLOCK_SIZE;
   if (tail > frame_end) {
-    r.reject_reason = "dests_len_too_long";
+    // Short 0xD4 programming phase acknowledgement (observed length 0x1a):
+    // the destination list is present, but no encrypted block follows. The
+    // plain tail is counter-invariant, confirming it carries no crypto code.
+    const size_t dests_end = pkt_offset::FIRST_DEST + r.dests_len;
+    if (r.type != msg_type::PROGRAM_RESPONSE || !r.complete_frame || dests_end > frame_end) {
+      r.reject_reason = "dests_len_too_long";
+      return r;
+    }
+    for (uint8_t i = 0; i < r.num_dests; ++i) {
+      r.dst_addrs[i] = extract_addr(&raw[pkt_offset::FIRST_DEST + i * ADDR_SIZE]);
+    }
+    if (r.num_dests != 0) r.dst_addr = r.dst_addrs[0];
+    r.encrypted_block = false;
+    r.trailing.length = static_cast<uint8_t>(frame_end - dests_end);
+    memcpy(r.trailing.bytes, raw + dests_end, r.trailing.length);
+    r.valid = true;
     return r;
   }
   if (frame_end > raw_len) {

@@ -107,6 +107,7 @@ constexpr uint8_t COMMAND_ALT = 0x69;         ///< Alternate command format
 constexpr uint8_t PROGRAM = 0x70;             ///< Single-channel programming/P selector packet
 constexpr uint8_t STATUS = 0xca;              ///< Status response from blind
 constexpr uint8_t STATUS_ALT = 0xc9;          ///< Alternate status format
+constexpr uint8_t PROGRAM_RESPONSE = 0xd4;    ///< Programming phase ack / completion from receiver
 }  // namespace msg_type
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -279,6 +280,7 @@ struct ParseResult {
 
   // Payload (after decryption)
   uint8_t payload[COMMAND_BLOCK_SIZE]{};
+  bool encrypted_block{true};  ///< False for the short 0xD4 phase ack (plain tail, no block)
   FrameTail trailing{};
   uint8_t command{0};     ///< Command byte (for command/selector packets)
   uint8_t state{0};       ///< State byte (for status packets)
@@ -332,9 +334,9 @@ inline bool uses_one_byte_selector_envelope(uint8_t type) {
 
 /// Check if packet type uses a 3-byte address destination envelope.
 /// @param type Message type byte
-/// @return true for address envelopes (0x6a, 0x69, 0xca, 0xc9)
+/// @return true for address envelopes (0x6a, 0x69, 0xca, 0xc9, 0xd4)
 inline bool uses_three_byte_address_envelope(uint8_t type) {
-  return is_command_packet(type) || is_status_packet(type);
+  return is_command_packet(type) || is_status_packet(type) || type == msg_type::PROGRAM_RESPONSE;
 }
 
 /// Check if packet type carries a command byte in the decrypted payload.
