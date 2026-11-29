@@ -1,5 +1,27 @@
 # PR 121 hub review
 
+## Open findings at `6316c48`
+
+The reviewers ran these cases against the production hub and registry with simulated radio and flash.
+
+### Cancel can discard a completed removal
+
+1. Save cover `0xa831e5` on gateway `0x000001`, channel 3. Request link removal and confirm it for all receivers on that channel.
+2. Let the radio send all three removal packets. Deliver the last successful transmission result after the hub has drained its event queue, while the registry is running its adapters. Process the Web Cancel command during that pass.
+3. Restart and check the saved route. Repeat with the same radio events and let the hub process the final success before Cancel.
+
+Expected both runs to report `removal_sent` and clear the route. Cancel processed first produced `cancelled` and the route survived restart. Success processed first produced `removal_sent` and the route was absent. The run verified transmission and storage. It did not measure physical reception. [Hub event order](components/elero/elero.cpp#L35) · [Cancel handler and registry callback](components/elero/learn_in_manager.cpp#L267)
+
+### Existing group restore issue also occurs after training
+
+1. Save a group of 32 covers. Give 31 covers gateway `0x000001` on channel 2. Leave cover `0x040506` without a selected route. Restart and verify all 32 group members.
+2. Train that last cover on gateway `0x000001`, channel 3. Confirm UP and DOWN, then deliver its matching completion packet. Send STOP to the group and restart.
+3. Repeat with the first 31 covers on a different transmitter.
+
+Expected the saved group to retain its membership even if the hub rejects a command that exceeds the radio packet limit. Training ended in `ack_sent` and the new route survived. STOP returned `Too many group members for one remote`. Before restart the hub had one group. After restart it restored all 32 covers and zero groups. The control run restored all 32 covers and the group. Startup applies the per-transmitter command limit when it loads group membership. [Route selection](components/elero/device_registry.cpp#L327) · [Group validation](components/elero/device_registry.cpp#L1178) · [Group restore](components/elero/device_registry.cpp#L163)
+
+A separate control on the merge base (`c7349f3`) used a Web configuration edit to change the last cover from a second transmitter to the shared transmitter. Both revisions exported 32 covers and one group before restart, then 32 covers and zero groups after restart. The group restore behavior predates this PR. Training now provides another way to reach it.
+
 ## Hardware question for first enrollment
 
 The hub can finish the power-cycle command sequence without learning which blind answered. The open question is whether a factory-reset blind sends the same address-bearing programming reply as a blind that already has a remote. The capture in section 4 came from a blind that already had a remote. [Recorded frame](docs/PROTOCOL-LEARN-IN.md#4-the-short-phase-ack-0xd4-new-finding)
