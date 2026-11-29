@@ -201,6 +201,12 @@ Observed in all pairing sessions, ~0.1–0.3 s after P1 completes: [HW]
   is its own and is not checked) as completion, then still sends the Pdone ack.
   The documented `D4` completion is honored when it arrives (latched even
   mid-step). [HW — verified 2026-11-29: probe → reply → `ack_sent` in ~15 s]
+- Reply correlation: a status reply identifies neither the triggering command
+  nor the link channel. The hub therefore accepts a probe reply only within
+  2 s of a probe packet (by receive timestamp) and only when the hub's latest
+  transmission was the probe itself — an interleaved command on another link
+  invalidates the reply. [HW-adjacent: interference cases are unit-tested;
+  the happy path is hardware-verified]
 
 ## 6. Link removal (`0x45` / `92 08`)
 

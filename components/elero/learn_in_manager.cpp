@@ -14,6 +14,10 @@ static constexpr uint32_t AUTO_PAIR_STANDBY_DELAY_MS = 1000;
 // reporting failure instead of a false success.
 static constexpr uint32_t VERIFY_REPLY_TIMEOUT_MS = 5000;
 
+// How long after a probe packet its reply is accepted. Correlates the reply
+// with the probe; status replies carry no link-channel information.
+static constexpr uint32_t PROBE_REPLY_WINDOW_MS = 2000;
+
 const char *learn_in_state_str(LearnInState state) {
   switch (state) {
     case LearnInState::OPENING_STANDBY: return "opening_standby";
@@ -95,7 +99,7 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   mode_ = request.mode;
   confirmed_directions_ = 0;
   receiver_answered_ = false;
-  probe_sent_ = false;
+  probe_accept_until_ms_ = 0;
   learned_receiver_ = 0;
   verify_deadline_ms_ = 0;
   command_.dst_addr = request.receiver;
@@ -108,7 +112,7 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
   session_start_ms_ = get_time_provider().millis();
   session_timeout_ms_ = request.session_timeout_ms;
   session_deadline_ms_.store(session_start_ms_ + session_timeout_ms_, std::memory_order_relaxed);
-  probe_sent_ = false;
+  deadline_armed_.store(true, std::memory_order_relaxed);
   switch (mode_) {
     case LearnInMode::POWER_CYCLE:
       command_.payload[1] = packet::button::SINGLE_PAYLOAD_2;
@@ -225,7 +229,7 @@ void LearnInManager::begin_training_step_(LearnInState phase, uint32_t delay_ms)
   state_ = Sending{phase, next, get_time_provider().millis() + delay_ms};
 }
 
-void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
+void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw, uint32_t rx_ms, bool hub_last_tx_was_probe) {
   using namespace packet;
   // A D4 can arrive before the final TX repeat completes. Latch it in that step.
   const auto phase = state();
@@ -234,14 +238,17 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
   const bool from_receiver = raw.size() >= pkt_offset::SRC_ADDR + ADDR_SIZE &&
                              raw[pkt_offset::TYPE] == 0xd4 &&
                              extract_addr(&raw[pkt_offset::SRC_ADDR]) == receiver();
-  // Probe-based completion: once a probe went out, a status reply addressed to
-  // the gateway identity proves the receiver learned the link. The receiver's
-  // reply channel is its own, so it is intentionally not checked. Training
-  // modes wait for both direction confirms; first enrollment (POWER_CYCLE)
-  // does not know the receiver address yet and learns it from this reply.
-  const bool probe_window = mode_ == LearnInMode::POWER_CYCLE ? phase == LearnInState::VERIFYING
-                                                              : confirmed_directions_ == 3;
-  const bool probe_reply = probe_sent_ && probe_window &&
+  // Probe-based completion. A reply is accepted only within the probe window
+  // (by receive timestamp) and only if the hub's latest transmission was the
+  // probe: a status reply identifies neither the command nor the link channel
+  // that triggered it, so correlation must come from the hub's own TX history.
+  // First enrollment (POWER_CYCLE) does not know the receiver address and
+  // learns it from this reply.
+  const bool probe_window = probe_accept_until_ms_ != 0 && !time_reached_(rx_ms, probe_accept_until_ms_);
+  const bool probe_phase = mode_ == LearnInMode::POWER_CYCLE
+                               ? (phase == LearnInState::PROBING || phase == LearnInState::VERIFYING)
+                               : confirmed_directions_ == 3;
+  const bool probe_reply = probe_window && probe_phase && hub_last_tx_was_probe &&
                            raw.size() >= pkt_offset::FIRST_DEST + ADDR_SIZE + CC1101_APPEND_SIZE &&
                            raw.size() == static_cast<size_t>(raw[0]) + PACKET_TOTAL_OVERHEAD &&
                            (raw.back() & cc1101_status::CRC_OK_BIT) &&
@@ -254,7 +261,7 @@ void LearnInManager::on_receiver_frame(std::span<const uint8_t> raw) {
     if (mode_ == LearnInMode::POWER_CYCLE) {
       learned_receiver_ = extract_addr(&raw[pkt_offset::SRC_ADDR]);
       ESP_LOGI(TAG, "New link answered probe; enrolled receiver is 0x%06" PRIx32, learned_receiver_);
-      finish_(LearnInState::COMPLETE);
+      if (!is_busy()) finish_(LearnInState::COMPLETE);  // mid-probe: latched, completed when the step ends
       return;
     }
     ESP_LOGI(TAG, "New link answered probe; pairing complete");
@@ -303,8 +310,12 @@ void LearnInManager::cancel() {
 
 void LearnInManager::finish_(LearnInState state) {
   invalidate_tx_attempt();
-  session_deadline_ms_.store(0, std::memory_order_relaxed);
   state_ = state;
+  // Keep the deadline armed across intermediate wait states so the radio task
+  // still vetoes queued work after it; only terminal states disarm.
+  if (state != LearnInState::WATCH_MOVEMENT && state != LearnInState::WAIT_UP &&
+      state != LearnInState::WAIT_DOWN && state != LearnInState::VERIFYING)
+    deadline_armed_.store(false, std::memory_order_relaxed);
 }
 
 void LearnInManager::begin_probe_() {
@@ -346,6 +357,8 @@ void LearnInManager::on_tx_complete(bool success) {
   const uint32_t now = get_time_provider().millis();
   if (success) {
     step->retries = 0;
+    if (step->phase == LearnInState::PROBING)
+      probe_accept_until_ms_ = now + PROBE_REPLY_WINDOW_MS;  // accept replies from the first copy
     if (++step->sent_packets < packets_per_step_) {
       step->next_attempt_ms = now + packet::button::INTER_PACKET_MS;
       return;
@@ -369,10 +382,13 @@ void LearnInManager::on_tx_complete(bool success) {
     else if (next == LearnInState::WATCH_MOVEMENT && receiver_answered_)
       begin_training_step_(LearnInState::ACKNOWLEDGING);
     else if (step->phase == LearnInState::PROBING) {
-      probe_sent_ = true;
-      if (next == LearnInState::VERIFYING)
-        verify_deadline_ms_ = now + VERIFY_REPLY_TIMEOUT_MS;
-      finish_(next);
+      if (next == LearnInState::VERIFYING && receiver_answered_) {
+        finish_(LearnInState::COMPLETE);  // reply already latched mid-probe
+      } else {
+        if (next == LearnInState::VERIFYING)
+          verify_deadline_ms_ = now + VERIFY_REPLY_TIMEOUT_MS;
+        finish_(next);
+      }
     } else if (next == LearnInState::WATCH_MOVEMENT && confirmed_directions_ == 3 &&
                (mode_ == LearnInMode::TRAIN || mode_ == LearnInMode::AUTO_PAIR)) {
       // Both directions are confirmed and no completion frame was latched.
@@ -391,7 +407,7 @@ void LearnInManager::on_tx_complete(bool success) {
   if (++step->retries > packet::limits::SEND_RETRIES) {
     // A latched completion outweighs redundant repeat failures: the receiver
     // already confirmed, so acknowledge it instead of failing the session.
-    if (receiver_answered_) {
+    if (receiver_answered_ && step->phase != LearnInState::ACKNOWLEDGING) {
       ESP_LOGI(TAG, "Direction repeats failed but receiver already answered; acknowledging");
       begin_training_step_(LearnInState::ACKNOWLEDGING);
       return;

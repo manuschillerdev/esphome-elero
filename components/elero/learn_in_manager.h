@@ -48,7 +48,21 @@ struct LearnInStartRequest {
   uint32_t remote_addr{0};
   uint8_t remote_channel{0};
   uint8_t remote_counter{0};  // Counter seed for the emulated frame; 0 starts at 1.
+  bool confirm_all_receivers{false};  // REMOVE_LINK: operator accepted the multi-receiver blast radius
+  bool allow_unsaved_link{false};     // OPEN_STANDBY/REMOVE_LINK without a saved device (e.g. auto-paired links)
 };
+
+/// Hub-side admission rules for pairing operations. The hub owns these so every
+/// adapter (web, MQTT, native API) gets the same decisions; adapters only parse.
+/// @param saved_link reports whether a saved device covers (receiver, src_addr, channel)
+template<typename SavedLink>
+bool learn_in_request_allowed(const LearnInStartRequest &request, SavedLink &&saved_link) {
+  if (request.mode == LearnInMode::REMOVE_LINK && !request.confirm_all_receivers) return false;
+  if ((request.mode == LearnInMode::OPEN_STANDBY || request.mode == LearnInMode::REMOVE_LINK) &&
+      !request.allow_unsaved_link && !saved_link(request.receiver, request.src_addr, request.channel))
+    return false;
+  return true;
+}
 
 enum class LearnInState : uint8_t {
   IDLE = 0,
@@ -85,7 +99,10 @@ class LearnInManager : public TxClient {
   [[nodiscard]] bool confirm_up();
   [[nodiscard]] bool confirm_down();
   void cancel();
-  void on_receiver_frame(std::span<const uint8_t> raw);
+  /// @param rx_ms receive timestamp of the frame (for deadline/window checks)
+  /// @param hub_last_tx_was_probe false if the hub sent an unrelated command
+  ///        after the probe (the reply then belongs to that command, not the probe)
+  void on_receiver_frame(std::span<const uint8_t> raw, uint32_t rx_ms = 0, bool hub_last_tx_was_probe = true);
   [[nodiscard]] uint32_t receiver() const { return command_.dst_addr; }
   [[nodiscard]] LearnInMode mode() const { return mode_; }
 
@@ -126,9 +143,8 @@ class LearnInManager : public TxClient {
   /// Vetoes queued work once the session deadline has passed, even if the
   /// radio task picks the request up before the main loop reports the timeout.
   bool is_current_tx_attempt(uint32_t attempt) const override {
-    const uint32_t deadline = session_deadline_ms_.load(std::memory_order_relaxed);
-    if (deadline != 0 &&
-        static_cast<int32_t>(get_time_provider().millis() - deadline) >= 0)
+    if (deadline_armed_.load(std::memory_order_relaxed) &&
+        time_reached_(get_time_provider().millis(), session_deadline_ms_.load(std::memory_order_relaxed)))
       return false;
     return TxClient::is_current_tx_attempt(attempt);
   }
@@ -160,8 +176,9 @@ class LearnInManager : public TxClient {
   /// send the documented 0xD4 completion frame).
   void begin_probe_();
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
-  std::atomic<uint32_t> session_deadline_ms_{0};  ///< 0 = no deadline; read by the radio task
-  bool probe_sent_{false};
+  std::atomic<uint32_t> session_deadline_ms_{0};  ///< read by the radio task
+  std::atomic<bool> deadline_armed_{false};       ///< armed until a terminal state
+  uint32_t probe_accept_until_ms_{0};  ///< probe replies accepted up to this time (rx timestamp)
   uint32_t learned_receiver_{0};
   uint32_t verify_deadline_ms_{0};  ///< POWER_CYCLE: give up on the probe reply
   uint32_t hub_src_addr_{0};   // AUTO_PAIR: pairing identity used after standby.

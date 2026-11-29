@@ -490,6 +490,8 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
           }
           return true;
         }
+      } else if (registry != nullptr && registry->find(dst_addr) != nullptr) {
+        ESP_LOGW(TAG, "force_raw: bypassing registry for saved device 0x%06" PRIx32 " (bench use only)", dst_addr);
       }
 
       // Unknown address → raw TX (blocking, debug only)
@@ -700,6 +702,7 @@ std::string EleroWebServer::build_learn_in_state_json_() const {
       root["src_address"] = hex_str(learn_in.src_addr());
       root["channel"] = learn_in.channel();
     }
+    if (learn_in.learned_receiver() != 0) root["learned_receiver"] = hex_str(learn_in.learned_receiver());
   });
 }
 
@@ -1265,12 +1268,7 @@ void EleroWebServer::handle_learn_in_start_(struct mg_connection *c, JsonObject 
   request.packets = parse_hex_or(root, "packets", packet::program::PACKETS);
   request.session_timeout_ms = root["session_timeout_ms"] | 300000;
 
-  auto saved_link = [this](uint32_t receiver, uint32_t source, uint8_t channel) {
-    auto *registry = this->parent_->get_registry();
-    auto *cover = registry ? registry->find(receiver, DeviceType::COVER) : nullptr;
-    return cover && cover->config.src_address == source && cover->config.channel == channel;
-  };
-  if (const char *error = parse_training_request(root, derive_default_virtual_remote_address(0), saved_link, request)) {
+  if (const char *error = parse_training_request(root, derive_default_virtual_remote_address(0), request)) {
     this->ws_send(c, "error", build_web_json([&](JsonObject reply) { reply["msg"] = error; }));
     return;
   }

@@ -7,9 +7,9 @@
 
 namespace esphome::elero {
 
-// Preserve the existing power-cycle request. Other operations use the hub's own remote.
-template<typename SavedLink>
-const char *parse_training_request(JsonObject root, uint32_t owned, SavedLink saved_link, LearnInStartRequest &request) {
+// Parse-only: admission rules (saved link, removal confirmation) live at the
+// hub entry point (Elero::start_learn_in) so all adapters decide identically.
+inline const char *parse_training_request(JsonObject root, uint32_t owned, LearnInStartRequest &request) {
   if (root["mode"].isNull()) return nullptr;
   const std::string_view mode = root["mode"] | "";
   if (mode == "power_cycle") return nullptr;
@@ -22,6 +22,8 @@ const char *parse_training_request(JsonObject root, uint32_t owned, SavedLink sa
   auto parsed = std::from_chars(address.data() + 2, end, request.receiver, 16);
   if (parsed.ec != std::errc{} || parsed.ptr != end || request.receiver == 0) return "Invalid receiver address";
   request.packets = packet::program::PACKETS;
+  request.confirm_all_receivers = root["confirm_all_receivers"] | false;
+  request.allow_unsaved_link = root["allow_unsaved_link"] | false;
   if (mode == "train") {
     request.mode = LearnInMode::TRAIN;
     return nullptr;
@@ -40,11 +42,6 @@ const char *parse_training_request(JsonObject root, uint32_t owned, SavedLink sa
     request.mode = LearnInMode::AUTO_PAIR;
     return nullptr;
   }
-  if (!saved_link(request.receiver, owned, request.channel) &&
-      !(mode == "remove_link" && (root["allow_unsaved_link"] | false)))
-    return "Select a saved cover with this gateway channel";
-  if (mode == "remove_link" && !(root["confirm_all_receivers"].is<bool>() && root["confirm_all_receivers"].as<bool>()))
-    return "Confirm removal from all receivers that use this gateway remote and channel";
   request.mode = mode == "open_standby" ? LearnInMode::OPEN_STANDBY : LearnInMode::REMOVE_LINK;
   return nullptr;
 }

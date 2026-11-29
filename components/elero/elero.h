@@ -117,9 +117,9 @@ class Elero : public Component, private RfTransportPort {
                                       std::span<const uint8_t> trailing = {});
 
   // Learn-in / provisioning primitives.
-  [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request) {
-    return learn_in_.start(request);
-  }
+  // The hub owns admission rules (saved-link, removal confirmation) so all
+  // adapters get identical decisions; adapters only parse transport syntax.
+  [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request);
   [[nodiscard]] bool confirm_learn_in_up() { return learn_in_.confirm_up(); }
   [[nodiscard]] bool confirm_learn_in_down() { return learn_in_.confirm_down(); }
   void cancel_learn_in() { learn_in_.cancel(); }
@@ -230,6 +230,7 @@ class Elero : public Component, private RfTransportPort {
   TaskHandle_t rf_task_handle_{nullptr};
   QueueHandle_t rx_queue_handle_{nullptr};       ///< RF task -> main loop: RfPacketInfo
   QueueHandle_t tx_queue_handle_{nullptr};       ///< Main loop -> RF task: RfTaskRequest
+  const TxClient *last_tx_client_{nullptr};      ///< Correlates probe replies with the probe
   QueueHandle_t tx_done_queue_handle_{nullptr};  ///< RF task -> main loop: TxResult
 #endif
 };

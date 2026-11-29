@@ -325,7 +325,11 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.cmd = cmd;
   req.client = client;
   req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
-  return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
+  if (xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS) {
+    this->last_tx_client_ = client;
+    return true;
+  }
+  return false;
 #else
   return false;
 #endif
@@ -360,7 +364,8 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   // 0xD4: completion frames; 0xCA: probe replies (functional completion proof
   // on receivers that never send 0xD4). Cheap early-out when no session runs.
   if ((pkt.type == 0xd4 || pkt.type == 0xca) && this->learn_in_.is_active())
-    this->learn_in_.on_receiver_frame({pkt.raw, pkt.raw_len});
+    this->learn_in_.on_receiver_frame({pkt.raw, pkt.raw_len}, pkt.timestamp_ms,
+                                      this->last_tx_client_ == &this->learn_in_);
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
@@ -379,6 +384,21 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
 #endif
 }
 
+
+// Hub-owned learn-in admission: every adapter (web, MQTT, native API) gets the
+// same decision; adapters only parse transport syntax.
+bool Elero::start_learn_in(const LearnInStartRequest &request) {
+  auto saved_link = [this](uint32_t receiver, uint32_t src, uint8_t channel) {
+    auto *cover = this->registry_ != nullptr ? this->registry_->find(receiver, DeviceType::COVER) : nullptr;
+    return cover != nullptr && cover->config.src_address == src && cover->config.channel == channel;
+  };
+  if (!learn_in_request_allowed(request, saved_link)) {
+    ESP_LOGW(TAG, "Learn-in rejected by admission rules (mode=%u receiver=0x%06" PRIx32 ")",
+             static_cast<unsigned>(request.mode), request.receiver);
+    return false;
+  }
+  return learn_in_.start(request);
+}
 
 bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
                               uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2, uint8_t hop,
@@ -406,6 +426,7 @@ bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t chann
   req.client = nullptr;  // No completion callback
 
   if (xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS) {
+    this->last_tx_client_ = nullptr;  // raw bench TX is never the learn-in probe
     ++raw_msg_cnt;
     if (raw_msg_cnt > packet::limits::COUNTER_MAX)
       raw_msg_cnt = 1;
