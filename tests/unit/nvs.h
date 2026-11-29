@@ -16,7 +16,7 @@ inline int nvs_commit(nvs_handle_t) { return ESP_OK; }
 inline int nvs_get_blob(nvs_handle_t h, const char *key, void *dest, size_t *length) {
   if (!h) return -1;
   auto it = h->blobs.find(key);
-  if (it == h->blobs.end()) return ESP_ERR_NVS_NOT_FOUND;
+  if (it == h->blobs.end() || it->second.empty()) return ESP_ERR_NVS_NOT_FOUND;
   if (dest && *length < it->second.size()) return ESP_ERR_NVS_INVALID_LENGTH;
   *length = it->second.size();
   if (dest) std::memcpy(dest, it->second.data(), *length);

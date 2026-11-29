@@ -5,6 +5,14 @@ import {LearnInMode} from './LearnInMode';
 interface LearnInStartPayload {
   'mode'?: LearnInMode;
   'receiver_address'?: string;
+  'remote_address'?: string;
+  'remote_channel'?: number;
+  'remote_counter'?: number;
+  'allow_unsaved_link'?: boolean;
+  /**
+   * Number of copies per step for power-cycle pairing.
+   */
+  'packets'?: number;
   /**
    * Must be true to remove the gateway channel from every receiver that learned it.
    */
@@ -14,7 +22,7 @@ interface LearnInStartPayload {
    * 3-byte virtual remote/source address (hex string)
    * @example 0x17a753
    */
-  'src_address': string;
+  'src_address'?: string;
   /**
    * RF channel to learn in
    * @example 5

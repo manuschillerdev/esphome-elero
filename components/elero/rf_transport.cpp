@@ -12,7 +12,7 @@ bool RfTransport::drain_rx_(RfTransportPort &port) {
   });
 }
 
-void RfTransport::start_request_(const RfTaskRequest &request) {
+void RfTransport::start_request_(const RfTaskRequest &request, RfTransportPort &port) {
   switch (request.type) {
     case RfTaskRequest::Type::TX: {
       const size_t size = packet::build_command_packet(request.cmd, this->tx_buffer_);
@@ -26,7 +26,7 @@ void RfTransport::start_request_(const RfTaskRequest &request) {
           this->driver_.load_and_transmit(this->tx_buffer_, size)) {
         this->active_ = result;
       } else {
-        this->completion_.put(result);
+        port.publish_completion(result);
       }
       break;
     }
@@ -39,26 +39,24 @@ void RfTransport::start_request_(const RfTaskRequest &request) {
   }
 }
 
-bool RfTransport::poll_tx_() {
+bool RfTransport::poll_tx_(RfTransportPort &port) {
   if (!this->active_) return false;
   const auto result = this->driver_.failed() ? TxPollResult::FAILED : this->driver_.poll_tx();
   if (result == TxPollResult::PENDING) return false;
   this->active_->success = result == TxPollResult::SUCCESS;
-  if (this->active_->success) this->active_->aired_ms = get_time_provider().millis();
-  this->completion_.put(*this->active_);
+  port.publish_completion(*this->active_);
   this->active_.reset();
   return result == TxPollResult::FAILED;
 }
 
 bool RfTransport::step(RfTransportPort &port) {
-  this->completion_.flush([&](const TxResult &result) { return port.publish_completion(result); });
   // Never flush an unread reply or partial capture to admit another command.
   const bool rx_idle = this->drain_rx_(port);
-  if (!this->active_ && rx_idle && this->completion_.empty()) {
+  if (!this->active_ && rx_idle) {
     RfTaskRequest request;
-    if (port.take_request(request)) this->start_request_(request);
+    if (port.take_request(request)) this->start_request_(request, port);
   }
-  const bool tx_failed = this->poll_tx_();
+  const bool tx_failed = this->poll_tx_(port);
   // A fast reply can arrive while poll_tx restores RX routing.
   const bool rx_idle_after_tx = this->drain_rx_(port);
   if (!this->active_ && rx_idle_after_tx && !this->driver_.failed()) {

@@ -113,7 +113,7 @@ To restore from a backup (or migrate from older YAML): Hub → Backup & Restore 
 
 ### Save more than one remote for a blind
 
-Each blind has one receiver address and one device in Home Assistant. A control link contains a transmitter address and a channel on that transmitter. The same transmitter and channel can control several blinds.
+Each blind has one receiver address and one device in Home Assistant. A control link contains a transmitter address and a channel on that transmitter. The same transmitter and channel can control several blinds. Select a dedicated route for individual movement. A selector command on a shared route reaches each blind that uses it.
 
 Use the WebSocket command `upsert_device` to save the links for a cover. This example adds three links to blind A. The gateway uses remote B on channel 1 for its commands.
 
@@ -135,6 +135,10 @@ Use the WebSocket command `upsert_device` to save the links for a cover. This ex
 
 An explicit `links` list replaces the saved links for that blind. Include the selected command route in the list. To remove remote C, omit its entry. To select D and remove B, set the outer `src_address` and `channel` to D and 3 in the same request and omit B from the list. An `upsert_device` request that omits `links` keeps the known links. Restoring a backup replaces the listed blind’s links with the set in the backup. An edit to the hub changes its configuration. Physical pairing and removal require a radio command.
 
+Removing the selected link clears the command route. The hub keeps the cover and its other links. Movement and polling require a selected route. Pair a new link or select a known route with `upsert_device`.
+
+If the hub reports `storage_error`, check `unsaved_receivers` in the pairing event. Each address identifies a cover whose change did not reach storage. Use `upsert_device` to save the correct links for those receivers. To clear a removed command route, set `src_address` to `0x000000` and `channel` to `0`. This edit sends no radio command.
+
 ### Pair with a remote that already controls the motor
 
 Use one spare receiver and a hand transmitter that already controls it. Leave motor power on. Use a gateway channel that no other receiver has learned. The physical motor test is pending.
@@ -142,7 +146,7 @@ Use one spare receiver and a hand transmitter that already controls it. Leave mo
 1. Open `/elero` on the test gateway. On **Packets**, check that an action on the hand transmitter produces a packet and a reply from the intended receiver. Record the receiver address and model. Check that **Hub** shows the frequency used by the hand transmitter.
 2. Open **Hub → Learn-In**. Use the hand transmitter to put the receiver into programming standby. On a TempoTel 2 or LumeroTel 2, hold UP, DOWN and P together for three seconds on the paired channel. If a saved channel on this gateway already controls the receiver, you can instead select **Open standby with a paired gateway channel**. Check the receiver response.
 3. Select **Pair with the receiver in standby**. Enter the receiver address and the spare gateway channel. Record the virtual remote address shown. Start pairing. Press **Confirm UP movement** as upward travel starts and **Confirm DOWN movement** as downward travel starts. For the TempoTel 2 procedure, confirm each direction within one second of the start of that movement.
-4. Wait for **Ack Sent**. This records the gateway's reply to the receiver's completion packet.
+4. A matching completion packet starts the gateway acknowledgement. Some receivers only send ordinary status. When the hub reports `verifying`, check that the intended blind responds to the new channel. Use `upsert_device` to record a link you have verified. Targeted training expires at the session deadline if the completion frame is missing. Power-cycle pairing reports `complete` after DOWN. Automatic pairing starts P1 when the selected receiver replies STOPPED to the trained remote. If the reply never arrives, the session expires.
 5. To send movement commands through the new gateway link, select it as the command route. In a backup, set the cover's `src_address` and `channel` to the gateway address and spare channel. Include the gateway link and each hand transmitter in `links`. Restore the backup. The hub can use any saved gateway link for standby and removal through the WebSocket API.
 6. Verify pairing by moving and stopping the motor from the new gateway channel. Verify that the original hand transmitter can still move and stop it.
 7. After the movement test passes, select **Remove a gateway channel from receivers**. Select the saved test cover. Read the list of saved receivers before confirming. Any receiver in range that learned this gateway address and channel can lose the link. **Removal Sent** records transmission. Repeat the same movement command from the spare channel. It should have no effect. Then check that the original transmitter still moves and stops the motor.

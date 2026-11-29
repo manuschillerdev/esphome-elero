@@ -112,11 +112,10 @@ class EleroWebServer : public Component, public OutputAdapter {
 
   /// Dispatch a command byte to a known device with proper FSM + follow-ups.
   /// This is the single low-level primitive — cmd handler calls into this.
-  bool dispatch_device_command_(Device &dev, uint8_t cmd_byte);
 
   // Parse NvsDeviceConfig / NvsGroupConfig from JSON objects
   bool parse_device_config_(JsonObject root, NvsDeviceConfig &config, std::string &error,
-                            bool preserve_commands = false);
+                            bool partial_edit = false);
   bool parse_group_config_(JsonObject root, NvsGroupConfig &config, std::string &error);
 
   LearnInState last_learn_in_state_{LearnInState::IDLE};

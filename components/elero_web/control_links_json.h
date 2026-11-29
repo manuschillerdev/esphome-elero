@@ -28,7 +28,8 @@ inline bool read_control_links(JsonObject obj, const NvsDeviceConfig &cfg,
     return false;
   }
   links.emplace();
-  for (JsonVariant item : obj["links"].as<JsonArray>()) {
+  const auto list = obj["links"].as<JsonArray>();
+  for (JsonVariant item : list) {
     uint32_t address = 0;
     if (item["src_address"].is<uint32_t>()) {
       address = item["src_address"].as<uint32_t>();

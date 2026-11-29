@@ -36,6 +36,7 @@ class DeviceRegistry {
 
     /// Enable NVS persistence (MQTT/NVS modes). Must be called before setup.
     void set_nvs_enabled(bool en) { nvs_enabled_ = en; }
+    [[nodiscard]] bool can_save_devices() const { return nvs_enabled_ && device_index_complete_; }
     [[nodiscard]] bool is_nvs_enabled() const { return nvs_enabled_; }
 
     /// Set/get hub operating mode (for web UI mode reporting).
@@ -71,15 +72,13 @@ class DeviceRegistry {
     bool add_control_link(Device &cover, ControlLink link);
     bool remove_control_link(Device &cover, ControlLink link);
 
-    /// First enrollment completed: register the learned receiver, or add the
-    /// link to the cover we already know. Returns the device, nullptr on failure.
-    Device *complete_first_enrollment(uint32_t receiver, ControlLink link);
+    /// A newly learned link is now live on this receiver: register it, or add
+    /// the link to the cover we already know. Selects the link as the command
+    /// route when the cover has none (e.g. after its last link was removed).
+    Device *record_learned_link(uint32_t receiver, ControlLink link, ControlLink trained_remote = {});
 
-    /// Forget a link wherever it appears (after the RF removal command).
-    /// Promotes the first remaining link when the forgotten one was the
-    /// selected route; a sole link stays as a dead route with a warning, so
-    /// the operator can see what broke. Returns the number of devices changed.
-    size_t forget_control_link(ControlLink link);
+    /// Remove the link from every cover. Collect any receiver addresses that failed to save.
+    bool forget_control_link(ControlLink link, std::vector<uint32_t> &unsaved);
 
     /// Remove a device by address and type. Returns true if found and removed.
     bool remove(uint32_t address, DeviceType type);
@@ -110,6 +109,7 @@ class DeviceRegistry {
 
     /// Dispatch a command byte to a cover device (open/close/stop + FSM + enqueue + poll).
     /// Returns queue admission, not confirmation from the receiver.
+    bool command_device(Device &device, uint8_t command);
     bool command_cover(Device &dev, uint8_t cmd_byte);
     bool command_cover_action(Device &dev, const char *action);
     /// Entity-bound route: resolve the current cover by ID and require it to be
@@ -245,7 +245,7 @@ class DeviceRegistry {
     bool nvs_enabled_{false};
     HubMode mode_{HubMode::NATIVE};
 
-    std::array<bool, MAX_DEVICES> unreadable_slots_{};
+    bool device_index_complete_{false};  ///< Set only after every persistent slot was read.
     ESPPreferenceObject group_prefs_[MAX_GROUPS]{};
     bool prefs_initialized_{false};
 

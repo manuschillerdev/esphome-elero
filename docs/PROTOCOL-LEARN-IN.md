@@ -49,9 +49,12 @@ flowchart TD
     A[learn_in_start auto_pair] --> V{valid? receiver, remote addr/ch, not busy}
     V -- no --> REJ[reject, stay IDLE]
     V -- yes --> S1[OPENING_STANDBY: TX 6A/E1 as remote_addr x3]
-    S1 -->|TX ok| SWAP[swap identity: src=hub_addr, ch=new_ch]
+    S1 -->|standby burst sent| WAIT[WAIT_STANDBY]
+    S1 -->|matching STOPPED after first successful send| SWAP[use gateway identity]
+    WAIT -->|matching STOPPED| SWAP
+    WAIT -->|session expires| TO
     S1 -->|retries exhausted| F[FAILED]
-    SWAP -->|+1.0 s| P1[TRAIN_P1: TX 70/80 x3]
+    SWAP --> P1[TRAIN_P1: TX 70/80 x3]
     P1 -->|+2.1 s| P2[TRAIN_P2: TX F8/zero x3]
     P2 -->|+0.5 s| P3[TRAIN_P3: TX 78/00 x3]
     P3 --> W[WATCH_MOVEMENT: receiver jogging]
@@ -61,9 +64,12 @@ flowchart TD
     CD --> W
     CU --> W
     W -->|D4 dest=000000, fwd=hub, ch match, CRC ok, both dirs| ACK[ACKNOWLEDGING: TX 78/08 01/00 x3]
-    ACK --> AS[ACK_SENT - done]
+    ACK -->|link saved| AS[ACK_SENT]
+    ACK -->|save fails| ERR[STORAGE_ERROR]
     W -->|300 s session exceeded| TO[TIMED_OUT]
-    W -->|functional probe answered by new link| DONE[PAIRED - practical criterion]
+    W -->|both directions sent| P[PROBING: send STOP]
+    P --> VFY[VERIFYING]
+    VFY -->|matching completion D4| ACK
     A -.->|cancel| X[CANCELLED]
     W -.->|cancel| X
 ```
@@ -108,17 +114,37 @@ enrollment security boundary. [REF]
 
 ## 1b. First enrollment (`POWER_CYCLE`)
 
-After the power-cycle programming window opens, the hub registers with its own
-identity: P (`0x70`/`0x80`, new channel), then jog confirms UP (`0x44`/`0x20`)
-and DOWN (`0x44`/`0x40`). [REF + prior unit fixtures]
+The current hub sends P on the selected channel, then sends UP and DOWN when
+the operator confirms each direction. It reports `complete` when it has sent
+DOWN. This shows that the hub sent the commands. Receiver acceptance after a
+power cycle still needs a hardware test. An independently verified link can be
+saved through the registry with `upsert_device`.
 
-The manager then verifies before reporting success: it probes the fresh channel
-with a selector-envelope STOP (`0x44`, since the receiver address is unknown),
-treats a `0xCA` reply addressed to the gateway as completion, and **learns the
-receiver address from the reply's src** (`learned_receiver`). Silence within 5 s
-yields `failed`, never a false `complete`. Unit-tested; **not yet
-hardware-verified**. Whether receivers answer selector-envelope commands with
-`fwd = transmitter` is assumed from the `0x6A` behavior. **[?]**
+There is evidence for using the same addressed sequence as standby training.
+The eleropy author lists a power cycle and the Async command as two ways to enter
+standby. The programming handler says that a receiver in standby replies to P1
+with its address in a `0xD4` packet. The handler uses a configured address for
+P2 and P3. The encoder puts only the selected channel in the P1 destination
+field. It puts the receiver address in P2 and P3.
+[Standby procedure](https://github.com/stanleypa/eleropy/blob/05058c5e19b3f236665e919b2ad34d9517e87e2a/README.md#L22-L27)
+· [Programming handler](https://github.com/stanleypa/eleropy/blob/05058c5e19b3f236665e919b2ad34d9517e87e2a/main.py#L24-L43)
+· [Encoder](https://github.com/stanleypa/eleropy/blob/05058c5e19b3f236665e919b2ad34d9517e87e2a/eleroProtocol.py#L228-L250)
+
+Our capture in section 4 shows a trained receiver sending its address after
+P1, with channel zero in the reply. For first enrollment, this suggests using
+the source of the programming reply as the receiver and keeping the channel
+selected at start. The corresponding exchange with a factory-reset receiver
+still needs a capture.
+
+### Hub and storage decisions
+
+| Input | Owner | Result |
+|---|---|---|
+| Startup reads every device slot | Registry | It can now create or change a saved cover. A read error or duplicate identity keeps device writes closed. A duplicate leaves both records intact for recovery. |
+| Targeted training or removal request | Hub | Require a writable device registry before sending the first frame. |
+| Standby send succeeds, then the target replies STOPPED to the handheld | Hub | Start P1 under the selected gateway identity. With no reply, the session expires. The captured P1-to-P2 and P2-to-P3 intervals still apply. |
+| Both direction sends succeed and a full completion frame matches the route | Hub | Send the acknowledgement. A short frame cannot confirm the link. |
+| Confirmed link reaches storage | Registry | Commit the complete cover record before publishing it. A write failure produces `storage_error`. |
 
 ## 2. Programming standby (`0x6A` / `E1`)
 
@@ -194,21 +220,10 @@ Observed in all pairing sessions, ~0.1–0.3 s after P1 completes: [HW]
   pairings (each followed by functional control on the new link). Either this
   receiver model completes silently, or the completion requires conditions we
   did not meet. **[?]**
-- Consequence for implementations: do not gate success on the completion frame.
-  `LearnInManager` therefore **probes** after both direction confirms: it sends
-  STOP from the new link and treats a `0xCA` status reply addressed to the
-  gateway identity (src = receiver, fwd = gateway; the receiver's reply channel
-  is its own and is not checked) as completion, then still sends the Pdone ack.
-  The documented `D4` completion is honored when it arrives (latched even
-  mid-step). [HW — verified 2026-11-29: probe → reply → `ack_sent` in ~15 s]
-- Reply correlation: a status reply identifies neither the triggering command
-  nor the link channel. The hub therefore accepts a probe reply only if it was
-  received inside the probe window (first probe packet's air time through 2 s
-  after the last), the session deadline has not passed at the receive
-  timestamp, and the hub's latest **aired** transmission was the probe — TX
-  completion order, not queue order, so a command queued but not yet
-  transmitted cannot masquerade as the probe's cause. [HW-adjacent:
-  interference cases are unit-tested; the happy path is hardware-verified]
+- The hub accepts a matching completion frame after both direction steps.
+  It sends Pdone and saves the link after transmission succeeds.
+- With no completion frame, the hub sends STOP and waits until the session deadline. Status packets still update device state. They carry no command
+  identifier or learned channel and cannot confirm a pairing.
 
 ## 6. Link removal (`0x45` / `92 08`)
 

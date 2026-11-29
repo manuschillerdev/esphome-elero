@@ -4,7 +4,6 @@
 #include "nvs_config.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
-#include "esphome/core/preferences.h"
 #include <nvs.h>
 #include <cstdio>
 #include <cstring>
@@ -21,8 +20,17 @@ class DeviceRecordStore {
     const auto result = load(slot, config, links);
     if (result != ESP_ERR_NVS_NOT_FOUND) return result;
     const uint32_t legacy_key = fnv1_hash("elero_device") + slot;
-    if (!global_preferences->load_from_key(legacy_key, reinterpret_cast<uint8_t *>(&config), sizeof(config)) ||
-        !config.is_valid()) return ESP_ERR_NVS_NOT_FOUND;
+    Handle handle;
+    auto error = nvs_open("esphome", NVS_READONLY, &handle.value);
+    if (error != ESP_OK) return error;
+    char key[16];
+    snprintf(key, sizeof(key), "%lu", static_cast<unsigned long>(legacy_key));
+    size_t size = sizeof(config);
+    error = nvs_get_blob(handle.value, key, &config, &size);
+    if (error != ESP_OK) return error;
+    if (size != sizeof(config)) return ESP_ERR_NVS_INVALID_LENGTH;
+    if (config.version == 0) return ESP_ERR_NVS_NOT_FOUND;
+    if (!config.is_valid()) return ESP_ERR_NVS_INVALID_LENGTH;
     // The legacy header already contains the first link and selected route.
     // Keep the device available if space is low. The next boot retries the copy.
     links.clear();
@@ -59,6 +67,7 @@ class DeviceRecordStore {
     result = nvs_get_blob(handle.value, key, blob.data(), &size);
     if (result != ESP_OK) return result;
     std::memcpy(&config, blob.data(), sizeof(config));
+    if (config.version != 0 && !config.is_valid()) return ESP_ERR_NVS_INVALID_LENGTH;
     links.resize((size - sizeof(config)) / sizeof(ControlLink));
     if (!links.empty()) std::memcpy(links.data(), blob.data() + sizeof(config), size - sizeof(config));
     return ESP_OK;

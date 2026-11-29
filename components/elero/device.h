@@ -113,6 +113,8 @@ struct Device {
     bool            active{false};       ///< false = empty slot
     NvsDeviceConfig config;              ///< Persistence format, used directly
     ControlLinks additional_links;        ///< Cover links other than the selected command route.
+    // Addressed commands can use channel zero. Learning a channel requires a nonzero channel.
+    bool has_command_route() const { return !is_remote() && config.src_address != 0; }
     ControlLink command_link() const { return ControlLink::from(config.src_address, config.channel); }
     template<typename F> void for_each_control_link(F &&fn) const {
         if (!is_cover()) return;

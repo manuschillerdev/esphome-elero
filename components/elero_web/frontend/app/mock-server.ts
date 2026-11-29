@@ -59,24 +59,28 @@ function address(value: string): string {
   return hex(Number(value), 6)
 }
 function validateDevice(input: DeviceSnapshot, previous?: DeviceSnapshot): DeviceSnapshot {
-  const config = { ...input, dst_address: address(input.dst_address) }
+  const config = { ...previous, ...input, dst_address: address(input.dst_address) }
   if (config.name && Buffer.byteLength(config.name) > 23) throw new Error('Device name exceeds 23 bytes')
   if (config.device_type !== 'remote') {
-    config.src_address = address(config.src_address ?? previous?.src_address ?? '0x000001')
-    config.channel ??= previous?.channel ?? 1
-    if (!Number.isInteger(config.channel) || config.channel < 1 || config.channel > 255) throw new Error('Channel must be 1..255')
+    config.src_address ??= '0x000001'
+    config.channel ??= 1
+    const routeCleared = config.device_type === 'cover' && config.src_address === '0x000000' && config.channel === 0
+    if (!routeCleared) config.src_address = address(config.src_address)
+    const minChannel = config.device_type === 'cover' ? 0 : 1
+    if (!Number.isInteger(config.channel) || config.channel < minChannel || config.channel > 255) throw new Error('Invalid command channel')
   }
   if (config.device_type === 'cover') {
     const route = { src_address: config.src_address!, channel: config.channel! }
-    const links = input.links ?? [route, ...(previous?.links ?? [])]
+    const selected = route.channel ? [route] : []
+    const links = input.links ?? [...selected, ...(previous?.links ?? [])]
     const unique = new Map<string, typeof route>()
     for (const link of links) {
       const src = address(link.src_address)
       if (!Number.isInteger(link.channel) || link.channel < 1 || link.channel > 255) throw new Error('Invalid link channel')
       unique.set(src + '/' + link.channel, { src_address: src, channel: link.channel })
     }
-    if (!unique.delete(route.src_address + '/' + route.channel)) throw new Error('Missing selected route in links')
-    config.links = [route, ...[...unique.values()].sort((a, b) => a.src_address.localeCompare(b.src_address) || a.channel - b.channel)]
+    if (selected.length && !unique.delete(route.src_address + '/' + route.channel)) throw new Error('Missing selected route in links')
+    config.links = [...selected, ...[...unique.values()].sort((a, b) => a.src_address.localeCompare(b.src_address) || a.channel - b.channel)]
   } else if (input.links !== undefined) throw new Error('Only covers have control links')
   for (const key of ['open_duration_ms', 'close_duration_ms', 'dim_duration_ms'] as const) {
     const value = config[key]
@@ -254,14 +258,11 @@ function find(value: string, type?: DeviceType): Device {
   if (!d || (type && d.config.device_type !== type)) throw new Error('Unknown device')
   return d
 }
-function upsert(input: DeviceSnapshot, preserveCommands = false): boolean {
+function upsert(input: DeviceSnapshot, partialEdit = false): boolean {
   const existing = devices.get(address(input.dst_address))
-  const c = validateDevice(input, preserveCommands ? existing?.config : undefined)
+  const c = validateDevice(input, partialEdit ? existing?.config : undefined)
   if (existing && existing.config.device_type !== c.device_type) throw new Error('Address already belongs to a different device type')
   if (!existing && devices.size >= 48) throw new Error('No free device slot')
-  if (preserveCommands && existing?.config.device_type === 'cover') {
-    for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) c[key] ??= existing.config[key]
-  }
   const d = existing ?? seed(c)
   d.config = { enabled: true, ...c }
   d.updatedAt = Math.max(1, now())
@@ -315,8 +316,8 @@ function restore(s: ConfigSnapshot): ImportResult {
 }
 let mockDirections = 0
 function learnState(state: LearnInState) {
-  const busy = ['programming', 'confirming_up', 'confirming_down', 'opening_standby', 'train_p1', 'train_p2', 'train_p3', 'train_up', 'train_down', 'acknowledging', 'removing_link'].includes(state)
-  const active = busy || ['wait_up', 'wait_down', 'watch_movement'].includes(state)
+  const busy = ['programming', 'confirming_up', 'confirming_down', 'opening_standby', 'train_p1', 'train_p2', 'train_p3', 'train_up', 'train_down', 'probing', 'acknowledging', 'removing_link'].includes(state)
+  const active = busy || ['wait_standby', 'wait_up', 'wait_down', 'watch_movement', 'verifying'].includes(state)
   learn = { ...learn, state, active, busy }
   if (!active) { clearTimeout(learnStep); clearTimeout(learnTimeout) }
   broadcast('learn_in_state', learn); log(`Learn-in: ${state}`)
@@ -402,16 +403,18 @@ function handle(ws: WebSocket, m: ClientMessage) {
       if (m.session_timeout_ms !== undefined && (m.session_timeout_ms <= 0 || m.session_timeout_ms > 0x7fffffff)) throw new Error('Invalid session timeout')
       const mode = m.mode ?? 'power_cycle'
       if (mode !== 'power_cycle') {
-        if (address(m.src_address) !== '0x000001' || !m.receiver_address || address(m.receiver_address) === '0x000000') throw new Error('Select the gateway source and a receiver')
-        if (mode !== 'train') {
+        if (address(m.src_address ?? '0x000001') !== '0x000001' || !m.receiver_address || address(m.receiver_address) === '0x000000') throw new Error('Select the gateway source and a receiver')
+        if (mode === 'auto_pair' && (!m.remote_channel || !m.remote_address || ['0x000000', '0x000001'].includes(address(m.remote_address)))) throw new Error('Select the trained remote and channel')
+        if (mode === 'remove_link' || mode === 'open_standby') {
           const d = devices.get(address(m.receiver_address))?.config
-          if (!d || d.device_type !== 'cover' || d.src_address !== '0x000001' || d.channel !== m.channel) throw new Error('Select a saved gateway link')
+          if (!m.allow_unsaved_link && !(d?.device_type === 'cover' && (d.links ?? []).some(link => address(link.src_address) === '0x000001' && link.channel === m.channel))) throw new Error('Select a saved gateway link')
           if (mode === 'remove_link' && !m.confirm_all_receivers) throw new Error('Confirm the affected receivers')
         }
       }
-      learn = { state: 'idle', active: false, busy: false, src_address: address(m.src_address), channel: m.channel, mode, receiver_address: m.receiver_address }
+      learn = { state: 'idle', active: false, busy: false, src_address: address(m.src_address ?? '0x000001'), channel: m.channel, mode, receiver_address: m.receiver_address }
       mockDirections = 0
-      if (mode === 'train') mockTraining(['train_p1', 'train_p2', 'train_p3', 'watch_movement'])
+      if (mode === 'auto_pair') mockTraining(['opening_standby', 'wait_standby', 'train_p1', 'train_p2', 'train_p3', 'watch_movement'])
+      else if (mode === 'train') mockTraining(['train_p1', 'train_p2', 'train_p3', 'watch_movement'])
       else if (mode === 'open_standby') mockTraining(['opening_standby', 'standby_sent'])
       else if (mode === 'remove_link') mockTraining(['removing_link', 'removal_sent'])
       else learnTransition('programming', 'wait_up')
@@ -420,10 +423,10 @@ function handle(ws: WebSocket, m: ClientMessage) {
     }
     case 'learn_in_confirm_up':
     case 'learn_in_confirm_down':
-      if (learn.state === 'watch_movement') {
+      if (learn.state === 'watch_movement' || learn.state === 'verifying') {
         const up = m.type === 'learn_in_confirm_up'
         mockDirections |= up ? 1 : 2
-        mockTraining(mockDirections === 3 ? [up ? 'train_up' : 'train_down', 'acknowledging', 'ack_sent'] : [up ? 'train_up' : 'train_down', 'watch_movement'])
+        mockTraining(mockDirections === 3 ? [up ? 'train_up' : 'train_down', 'probing', 'verifying'] : [up ? 'train_up' : 'train_down', 'watch_movement'])
         break
       }
       if (m.type === 'learn_in_confirm_down') {

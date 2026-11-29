@@ -1,5 +1,6 @@
 #pragma once
 
+#include <span>
 #include "elero_packet.h"
 #include "cc1101.h"
 #include "esphome/core/component.h"
@@ -39,6 +40,7 @@ struct RfPacketInfo {
   uint8_t raw_len;
   uint8_t raw[CC1101_FIFO_LENGTH];
 
+  std::span<const uint8_t> selectors() const { return {raw + packet::pkt_offset::FIRST_DEST, selector_count}; }
   uint32_t backward_address() const { return packet::extract_addr(raw + packet::pkt_offset::BWD_ADDR); }
   uint32_t forward_address() const { return packet::extract_addr(raw + packet::pkt_offset::FWD_ADDR); }
 

@@ -56,12 +56,12 @@ class Port : public RfTransportPort {
   std::deque<TxResult> completions;
   std::vector<std::vector<uint8_t>> received;
   bool take_request(RfTaskRequest &request) override {
-    if (requests.empty()) return false;
+    if (requests.empty() || completions.size() >= 8) return false;
     request = requests.front(); requests.pop_front(); return true;
   }
-  bool publish_completion(const TxResult &result) override {
-    if (completions.size() == 8) return false;
-    completions.push_back(result); return true;
+  void publish_completion(const TxResult &result) override {
+    ASSERT_LT(completions.size(), 8u);
+    completions.push_back(result);
   }
   void receive_frame(const uint8_t *data, size_t size) override {
     received.emplace_back(data, data + size);
@@ -147,14 +147,14 @@ TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   port.enqueue(10);
   for (int i = 0; i < 20; ++i) transport.step(port);
   ASSERT_EQ(port.completions.size(), 8u);
-  ASSERT_EQ(radio.sent.size(), 9u);
-  ASSERT_EQ(port.requests.size(), 1u);
+  ASSERT_EQ(radio.sent.size(), 8u);
+  ASSERT_EQ(port.requests.size(), 2u);
   radio.frames = {{1}, {}, {2}}; // CRC rejection between two valid frames
   radio.health = RadioHealth::STUCK;
   transport.step(port);
   EXPECT_EQ(port.received, (std::vector<std::vector<uint8_t>>{{1}, {2}}));
   EXPECT_EQ(radio.recoveries, 1u);
-  EXPECT_EQ(radio.sent.size(), 9u);
+  EXPECT_EQ(radio.sent.size(), 8u);
   for (uint32_t expected = 1; expected <= 10; ++expected) {
     ASSERT_FALSE(port.completions.empty());
     EXPECT_EQ(port.completions.front().attempt, expected);
@@ -164,6 +164,35 @@ TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   }
   EXPECT_TRUE(port.completions.empty());
   EXPECT_EQ(radio.sent.size(), 10u);
+}
+
+TEST_F(RfTransportTest, PublishResultsInOrderWithFramesBeforeTxAndAtRxHandoff) {
+  struct OrderedPort : Port {
+    std::vector<int> events;
+    void publish_completion(const TxResult &result) override {
+      events.push_back(result.success ? 1 : -1);
+      Port::publish_completion(result);
+    }
+    void receive_frame(const uint8_t *data, size_t size) override {
+      events.push_back(data[0]);
+      Port::receive_frame(data, size);
+    }
+  } ordered;
+  struct ReplyRadio : FakeRadio {
+    TxPollResult poll_tx() override {
+      frames.push_back({42});
+      return TxPollResult::SUCCESS;
+    }
+  } driver;
+  RfTransport ordered_transport(driver, rx, tx);
+  driver.frames = {{41}};
+  ordered.enqueue(1);
+  ordered_transport.step(ordered);
+  driver.frames = {{43}};
+  driver.accept = false;
+  ordered.enqueue(2);
+  ordered_transport.step(ordered);
+  EXPECT_EQ(ordered.events, (std::vector<int>{41, 1, 42, 43, -1}));
 }
 
 TEST_F(RfTransportTest, DriverCountsOverflowAndWatchdogRecoveryOnce) {

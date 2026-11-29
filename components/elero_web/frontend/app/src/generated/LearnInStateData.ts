@@ -7,6 +7,10 @@ interface LearnInStateData {
   'mode'?: LearnInMode;
   'receiver_address'?: string;
   /**
+   * Receivers whose link changes could not be saved.
+   */
+  'unsaved_receivers'?: string[];
+  /**
    * Backend learn-in session state.
    */
   'state': LearnInState;

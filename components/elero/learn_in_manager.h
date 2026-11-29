@@ -96,28 +96,25 @@ enum class LearnInState : uint8_t {
   ACK_SENT,
   REMOVING_LINK,
   REMOVAL_SENT,
+  STORAGE_ERROR,
+  WAIT_STANDBY,
 };
 
 const char *learn_in_state_str(LearnInState state);
 
 class LearnInManager : public TxClient {
  public:
-  using AckSentCallback = std::function<void(uint32_t receiver, ControlLink link)>;
-  void set_on_ack_sent(AckSentCallback callback) { on_ack_sent_ = std::move(callback); }
-  /// First enrollment (POWER_CYCLE) completed; carries the learned receiver address.
-  using CompleteCallback = std::function<void(uint32_t learned_receiver, ControlLink link)>;
-  void set_on_complete(CompleteCallback callback) { on_complete_ = std::move(callback); }
-  /// The RF removal command went out for this link; receivers in range dropped it.
-  using RemovalSentCallback = std::function<void(ControlLink link)>;
+  using PairedCallback = std::function<bool(uint32_t receiver, ControlLink link, ControlLink trained_remote)>;
+  using RemovalSentCallback = std::function<bool(ControlLink link, std::vector<uint32_t> &unsaved)>;
+  void set_on_paired(PairedCallback callback) { on_paired_ = std::move(callback); }
   void set_on_removal_sent(RemovalSentCallback callback) { on_removal_sent_ = std::move(callback); }
+  const std::vector<uint32_t> &unsaved_receivers() const { return unsaved_receivers_; }
   [[nodiscard]] bool start(const LearnInStartRequest &request);
   [[nodiscard]] bool confirm_up();
   [[nodiscard]] bool confirm_down();
   void cancel();
   /// Consumes the decoder's validated event; never re-reads the wire layout.
-  /// @param last_other_air_ms air time of the hub's latest non-probe
-  ///        transmission; a reply that followed it is not probe evidence
-  void on_receiver_frame(const RfPacketInfo &pkt, uint32_t last_other_air_ms);
+  void on_receiver_frame(const RfPacketInfo &pkt);
   [[nodiscard]] uint32_t receiver() const { return command_.dst_addr; }
   [[nodiscard]] LearnInMode mode() const { return mode_; }
 
@@ -134,12 +131,6 @@ class LearnInManager : public TxClient {
       ESP_LOGW("elero.learn_in", "Learn-in session timed out");
       return;
     }
-    if (state() == LearnInState::VERIFYING && time_reached_(now, verify_deadline_ms_)) {
-      ESP_LOGW("elero.learn_in", "Learn-in probe got no reply from the new link");
-      finish_(LearnInState::FAILED);
-      return;
-    }
-
     auto *step = std::get_if<Sending>(&state_);
     if (step == nullptr || !step->next_attempt_ms ||
         !time_reached_(now, *step->next_attempt_ms)) return;
@@ -167,11 +158,9 @@ class LearnInManager : public TxClient {
 
   [[nodiscard]] LearnInState state() const;
   [[nodiscard]] bool is_active() const;
-  /// POWER_CYCLE only: receiver address learned from its probe reply.
-  [[nodiscard]] uint32_t learned_receiver() const { return learned_receiver_; }
   [[nodiscard]] bool is_busy() const { return std::holds_alternative<Sending>(state_); }
-  [[nodiscard]] uint32_t src_addr() const { return command_.src_addr; }
-  [[nodiscard]] uint8_t channel() const { return command_.channel; }
+  [[nodiscard]] uint32_t src_addr() const { return pairing_link_.transmitter(); }
+  [[nodiscard]] uint8_t channel() const { return pairing_link_.channel(); }
 
  private:
   [[nodiscard]] static bool time_reached_(uint32_t now, uint32_t deadline);
@@ -187,26 +176,18 @@ class LearnInManager : public TxClient {
   void begin_step_(uint8_t command, LearnInState phase, LearnInState on_success);
   void finish_(LearnInState state);
   void begin_training_step_(LearnInState phase, uint32_t delay_ms = 0);
-  /// Probe completion: a STOP from the new link. A status reply addressed to
-  /// the gateway proves the receiver learned the link (some receivers never
-  /// send the documented 0xD4 completion frame).
   void begin_probe_();
-  AckSentCallback on_ack_sent_;
-  CompleteCallback on_complete_;
+  PairedCallback on_paired_;
+  ControlLink trained_remote_;
+  std::vector<uint32_t> unsaved_receivers_;
   RemovalSentCallback on_removal_sent_;
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
   std::atomic<uint32_t> session_deadline_ms_{0};  ///< read by the radio task
   std::atomic<bool> deadline_armed_{false};       ///< armed until a terminal state
-  bool probe_window_armed_{false};
-  uint32_t probe_window_start_ms_{0};     ///< first probe packet aired
-  uint32_t probe_accept_until_ms_{0};     ///< probe replies accepted up to this rx time
-  uint32_t learned_receiver_{0};
-  uint32_t verify_deadline_ms_{0};  ///< POWER_CYCLE: give up on the probe reply
-  uint32_t hub_src_addr_{0};   // AUTO_PAIR: pairing identity used after standby.
-  uint8_t hub_channel_{0};
+  ControlLink pairing_link_;  ///< Requested route, including during handheld standby.
   uint8_t next_training_counter_{1};
   uint8_t confirmed_directions_{0};
-  bool receiver_answered_{false};
+  bool completion_received_{false};
 
   EleroCommand command_{1, 0, 0, 0, packet::msg_type::PROGRAM,
                         packet::program::TYPE2, packet::program::HOP, {0, packet::button::SINGLE_PAYLOAD_2}};

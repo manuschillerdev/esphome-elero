@@ -43,10 +43,8 @@ inline std::string build_rf_json(const RfPacketInfo &pkt) {
     for (uint8_t i = 0; i < pkt.num_address_dests; ++i)
       destinations.add(hex_str(pkt.dst_addrs[i]));
 
-    const size_t first = packet::pkt_offset::FIRST_DEST;
     auto selectors = root["selectors"].to<JsonArray>();
-    for (uint8_t i = 0; i < pkt.selector_count; ++i)
-      selectors.add(raw[packet::pkt_offset::FIRST_DEST + i]);
+    for (uint8_t selector : pkt.selectors()) selectors.add(selector);
     if (pkt.type == packet::msg_type::BUTTON_GROUP) {
       root["bwd"] = hex_str(pkt.backward_address());
       root["fwd"] = hex_str(pkt.forward_address());

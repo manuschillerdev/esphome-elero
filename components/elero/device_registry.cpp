@@ -21,6 +21,7 @@ static const char *const TAG = "elero.registry";
 bool DeviceRegistry::enqueue_or_warn_(Device &dev, uint8_t cmd_byte,
                                       uint8_t packets, uint8_t type,
                                       const char *context, std::span<const uint8_t> channels) {
+    if (!dev.has_command_route()) return false;
     type = dev.config.wire_packet_type(cmd_byte, type);
     if (dev.sender.enqueue(dev.config.wire_command(cmd_byte), packets, type,
                            channels, cmd_byte == packet::command::STOP)) {
@@ -105,17 +106,25 @@ void DeviceRegistry::restore_all() {
         init_preferences();
     }
 
+    bool complete = true;
     size_t restored = 0;
     for (size_t i = 0; i < MAX_DEVICES; ++i) {
         NvsDeviceConfig cfg{};
         ControlLinks links;
         const auto result = DeviceRecordStore::restore(i, cfg, links);
-        unreadable_slots_[i] = result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND;
-        if (unreadable_slots_[i]) {
+        if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) {
+            complete = false;
             ESP_LOGE(TAG, "Cannot read device slot %zu", i);
             continue;
         }
         if (result == ESP_OK && cfg.is_valid()) {
+            const auto *existing = find(cfg.dst_address, cfg.type);
+            if (existing != nullptr && existing != &slots_[i]) {
+                complete = false;
+                ESP_LOGE(TAG, "Duplicate device 0x%06" PRIx32 " in slots %zu and %zu; device writes disabled",
+                         cfg.dst_address, slot_index(*existing), i);
+                continue;
+            }
             init_device(slots_[i], cfg);
             slots_[i].additional_links = std::move(links);
             ++restored;
@@ -125,6 +134,7 @@ void DeviceRegistry::restore_all() {
         }
     }
 
+    device_index_complete_ = complete;
     size_t restored_groups = 0;
     for (size_t i = 0; i < MAX_GROUPS; ++i) {
         NvsGroupConfig group{};
@@ -188,15 +198,19 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
     Device *slot = existing ? existing : find_free_slot_();
     if (!slot) return nullptr;
 
+    if (config.is_cover() && (config.src_address > 0xffffff || (config.src_address == 0 && config.channel != 0)))
+        return nullptr;
     const auto route = ControlLink::from(config.src_address, config.channel);
     if (!links) {
         links = existing ? existing->control_links() : ControlLinks{};
         if (config.is_cover() && route.valid()) links->push_back(route);
     }
     // The header stores the selected route. Store every other pair once, in address/channel order.
+    // A cover may be routeless (its last link was forgotten); its links then all
+    // live in the additional list until a newly learned link becomes the route.
     if (config.is_cover() && route.valid()) {
         if (std::erase(*links, route) == 0) return nullptr;
-    } else if (!links->empty()) {
+    } else if (!links->empty() && !config.is_cover()) {
         return nullptr;
     }
     for (auto link : *links) {
@@ -207,8 +221,8 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
 
     auto stored = config;
     const size_t idx = slot_index(*slot);
-    if (nvs_enabled_ && !prefs_initialized_) return nullptr;
-    if (prefs_initialized_) {
+    if (nvs_enabled_ && !can_save_devices()) return nullptr;
+    if (nvs_enabled_) {
         stored.updated_at = std::max<uint32_t>(1, millis());
         if (!DeviceRecordStore::save(idx, stored, *links)) return nullptr;
     }
@@ -247,6 +261,12 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config, std::optional<Cont
     return slot;
 }
 
+bool DeviceRegistry::command_device(Device &device, uint8_t command) {
+    if (device.is_cover()) return command_cover(device, command);
+    if (device.is_light()) return command_light(device, command);
+    return false;
+}
+
 bool DeviceRegistry::add_control_link(Device &cover, ControlLink link) {
     if (!cover.active || !cover.is_cover() || !link.valid()) return false;
     if (cover.has_control_link(link)) return true;
@@ -265,43 +285,43 @@ bool DeviceRegistry::remove_control_link(Device &cover, ControlLink link) {
     return upsert(cover.config, std::move(links)) != nullptr;
 }
 
-Device *DeviceRegistry::complete_first_enrollment(uint32_t receiver, ControlLink link) {
-    if (receiver == 0 || receiver > 0xffffff || !link.valid()) return nullptr;
-    if (Device *cover = find(receiver, DeviceType::COVER)) {
-        // Already registered under another identity: the receiver just gained
-        // one more link, not a new device.
-        return add_control_link(*cover, link) ? cover : nullptr;
-    }
+Device *DeviceRegistry::record_learned_link(uint32_t receiver, ControlLink link, ControlLink trained_remote) {
+    if (!can_save_devices() || receiver == 0 || receiver > 0xffffff || !link.valid()) return nullptr;
+    Device *cover = find(receiver, DeviceType::COVER);
     NvsDeviceConfig config{};
-    config.type = DeviceType::COVER;
-    config.dst_address = receiver;
-    config.src_address = link.transmitter();
-    config.channel = link.channel();
-    snprintf(config.name, NVS_NAME_MAX, "Blind 0x%06" PRIx32, receiver);
-    return upsert(config, ControlLinks{link});  // the set must contain the selected route
+    ControlLinks links;
+    if (cover != nullptr) {
+        config = cover->config;
+        links = cover->control_links();
+    } else {
+        config.type = DeviceType::COVER;
+        config.dst_address = receiver;
+        snprintf(config.name, NVS_NAME_MAX, "Blind 0x%06" PRIx32, receiver);
+    }
+    if (cover == nullptr || !cover->has_command_route()) {
+        config.src_address = link.transmitter();
+        config.channel = link.channel();
+    }
+    links.push_back(link);
+    if (trained_remote.valid()) links.push_back(trained_remote);
+    return upsert(config, std::move(links));
 }
 
-size_t DeviceRegistry::forget_control_link(ControlLink link) {
-    if (!link.valid()) return 0;
-    size_t changed = 0;
+bool DeviceRegistry::forget_control_link(ControlLink link, std::vector<uint32_t> &unsaved) {
+    unsaved.clear();
+    if (!can_save_devices() || !link.valid()) return false;
     for (auto &slot : slots_) {
         if (!slot.active || !slot.has_control_link(link)) continue;
         auto config = slot.config;
-        auto links = slot.control_links();  // includes the selected route
+        auto links = slot.control_links();
         std::erase(links, link);
         if (link == slot.command_link()) {
-            if (links.empty()) {
-                ESP_LOGW(TAG, "0x%06" PRIx32 ": forgotten link was the only route; "
-                              "keeping the dead route so the failure stays visible — re-pair to restore control",
-                         slot.config.dst_address);
-                continue;
-            }
-            config.src_address = links.front().transmitter();  // promote a surviving link
-            config.channel = links.front().channel();          // stays in the set; upsert re-splits
+            config.src_address = 0;
+            config.channel = 0;
         }
-        if (upsert(config, std::move(links)) != nullptr) ++changed;
+        if (!upsert(config, std::move(links))) unsaved.push_back(slot.config.dst_address);
     }
-    return changed;
+    return unsaved.empty();
 }
 
 bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
@@ -310,7 +330,8 @@ bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
 
     ESP_LOGI(TAG, "Removing %s at 0x%06" PRIx32, device_type_str(type), address);
     // Clear NVS (only when persistence is enabled)
-    if (nvs_enabled_ && prefs_initialized_) {
+    if (nvs_enabled_ && !can_save_devices()) return false;
+    if (nvs_enabled_) {
         size_t idx = slot_index(*dev);
         NvsDeviceConfig empty{};
         empty.version = 0;  // Mark as invalid
@@ -453,7 +474,7 @@ bool DeviceRegistry::command_cover_tilt(uint32_t address, float target) {
 }
 
 bool DeviceRegistry::step_cover(Device &dev, bool up) {
-    if (!dev.active || !dev.is_cover()) return false;
+    if (!dev.active || !dev.is_cover() || !dev.has_command_route()) return false;
     // Explicit steps bypass movement mode and command overrides. Both phases
     // use channel addressing; no angle or lift position is inferred from a pulse.
     if (!dev.sender.enqueue_short_press(up ? packet::command::UP : packet::command::DOWN)) return false;
@@ -617,7 +638,7 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
     if (group_type != DeviceType::COVER &&
         (cmd_byte == packet::command::FULL_UP || cmd_byte == packet::command::FULL_DOWN)) return false;
     for (size_t i = 0; i < count; ++i) {
-        if (devices[i] == nullptr || !devices[i]->active || devices[i]->is_remote()) {
+        if (devices[i] == nullptr || !devices[i]->active || !devices[i]->has_command_route()) {
             ESP_LOGW(TAG, "command_group: device[%zu] is not an active controllable device", i);
             return false;
         }
@@ -721,7 +742,7 @@ bool DeviceRegistry::command_saved_group(const char *id, uint8_t cmd_byte, std::
 
     for (uint8_t i = 0; i < group->member_count; ++i) {
         Device *dev = find(group->device_ids[i]);
-        if (dev == nullptr || dev->is_remote() || !dev->config.is_enabled()) {
+        if (dev == nullptr || !dev->has_command_route() || !dev->config.is_enabled()) {
             if (error != nullptr) *error = "Group contains unknown, disabled or non-controllable device";
             return false;
         }
@@ -1072,8 +1093,9 @@ void DeviceRegistry::persist_group_(const NvsGroupConfig &group, size_t slot_idx
 // ═════════════════════════════════════════════════════════════════════════════
 
 Device *DeviceRegistry::find_free_slot_() {
+    if (nvs_enabled_ && !device_index_complete_) return nullptr;
     for (auto &dev : slots_) {
-        if (!dev.active && !unreadable_slots_[slot_index(dev)]) return &dev;
+        if (!dev.active) return &dev;
     }
     return nullptr;
 }
@@ -1262,7 +1284,7 @@ GroupStateSnapshot DeviceRegistry::group_snapshot(const NvsGroupConfig &group, u
         if (member->is_cover()) {
             const auto snapshot = compute_cover_snapshot(*member, now);
             position_sum += snapshot.position;
-            all_position &= cover_sm::has_position_tracking(cover_context(member->config));
+            all_position &= member->has_command_route() && cover_sm::has_position_tracking(cover_context(member->config));
             opening |= snapshot.operation == cover_sm::Operation::OPENING;
             closing |= snapshot.operation == cover_sm::Operation::CLOSING;
         } else {

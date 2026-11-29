@@ -75,7 +75,7 @@ export function LearnInPanel() {
   const appliedDefaultSrcAddress = useSignal(srcAddress.value)
   const channel = useSignal(state.channel ?? 1)
   const sessionTimeoutSec = useSignal(300)
-  const selectedMode = useSignal<Operation>(state.mode ?? 'power_cycle')
+  const selectedMode = useSignal<Operation>(state.mode === 'auto_pair' ? 'train' : state.mode ?? 'power_cycle')
   const selectedReceiver = useSignal(state.receiver_address ?? '')
   const mode = state.active ? state.mode ?? 'power_cycle' : selectedMode.value
   const legacy = mode === 'power_cycle'
@@ -250,7 +250,7 @@ export function LearnInPanel() {
           <div className="flex flex-wrap gap-2 border-t border-border pt-4">
             <Button onClick={handleStart} disabled={!canStart} className="gap-2">
               {isBusy && active ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
-              {legacy ? 'Start learn-in' : operations[mode]}
+              {legacy ? 'Start learn-in' : mode === 'auto_pair' ? 'Automatic pairing' : operations[mode]}
             </Button>
             <Button onClick={sendLearnInConfirmUp} disabled={!isWaitingUp || isBusy} variant="secondary" className="gap-2">
               <ChevronUp className="size-4" />

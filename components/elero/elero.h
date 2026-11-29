@@ -15,6 +15,8 @@
 #include "learn_in_manager.h"
 #include <string>
 #include <atomic>
+#include <type_traits>
+#include <variant>
 
 #ifdef USE_ESP32
 #include <freertos/FreeRTOS.h>
@@ -45,6 +47,9 @@ static_assert(sizeof(esphome::elero::RfPacketInfo::payload) == sizeof(esphome::e
 
 namespace esphome {
 namespace elero {
+
+using RfEvent = std::variant<TxResult, RfPacketInfo>;
+static_assert(std::is_trivially_copyable_v<RfEvent>);  // FreeRTOS queues copy their items by value.
 
 class Elero : public Component, private RfTransportPort {
  public:
@@ -134,7 +139,7 @@ class Elero : public Component, private RfTransportPort {
  private:
   // ─── Protocol-level methods (stay on Elero — not hardware) ─────────────────
   bool take_request(RfTaskRequest &request) override;
-  bool publish_completion(const TxResult &result) override;
+  void publish_completion(const TxResult &result) override;
   void receive_frame(const uint8_t *frame, size_t size) override;
 
   // ─── RF task entry point ───────────────────────────────────────────────────
@@ -194,10 +199,8 @@ class Elero : public Component, private RfTransportPort {
   // ─── FreeRTOS IPC (cross-core communication) ──────────────────────────────
 #ifdef USE_ESP32
   TaskHandle_t rf_task_handle_{nullptr};
-  QueueHandle_t rx_queue_handle_{nullptr};       ///< RF task -> main loop: RfPacketInfo
+  QueueHandle_t rf_event_queue_{nullptr};        ///< RF task -> main loop, in observation order
   QueueHandle_t tx_queue_handle_{nullptr};       ///< Main loop -> RF task: RfTaskRequest
-  uint32_t last_other_air_ms_{0};                ///< Air time of the latest non-learn-in TX
-  QueueHandle_t tx_done_queue_handle_{nullptr};  ///< RF task -> main loop: TxResult
 #endif
 };
 
