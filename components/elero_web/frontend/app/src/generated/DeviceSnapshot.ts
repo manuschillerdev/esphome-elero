@@ -1,3 +1,4 @@
+import {ControlLink} from './ControlLink';
 import {DeviceType} from './DeviceType';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
@@ -7,6 +8,10 @@ import {CoverTiltMode} from './CoverTiltMode';
  * hex strings and decimal integers for backward compatibility.
  */
 interface DeviceSnapshot {
+  /**
+   * Configured links for this cover, including the selected command route.
+   */
+  'links'?: ControlLink[];
   /**
    * Type of device (cover, light, or remote control)
    */

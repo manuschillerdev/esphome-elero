@@ -97,6 +97,7 @@ bool LearnInManager::start(const LearnInStartRequest &request) {
 
   command_ = {};
   mode_ = request.mode;
+  this->last_aired_ms_ = 0;
   confirmed_directions_ = 0;
   receiver_answered_ = false;
   probe_window_armed_ = false;
@@ -231,7 +232,7 @@ void LearnInManager::begin_training_step_(LearnInState phase, uint32_t delay_ms)
   state_ = Sending{phase, next, get_time_provider().millis() + delay_ms};
 }
 
-void LearnInManager::on_receiver_frame(const RfPacketInfo &pkt, bool hub_last_aired_was_probe) {
+void LearnInManager::on_receiver_frame(const RfPacketInfo &pkt, uint32_t last_other_air_ms) {
   using namespace packet;
   // A D4 can arrive before the final TX repeat completes. Latch it in that step.
   const auto phase = state();
@@ -245,17 +246,20 @@ void LearnInManager::on_receiver_frame(const RfPacketInfo &pkt, bool hub_last_ai
   const bool from_receiver = pkt.type == 0xd4 && pkt.src == receiver();
 
   // Probe-based completion. A reply is accepted only if it was received inside
-  // the probe window [first probe air time, last air time + 2 s] and the hub's
-  // latest aired transmission was the probe: a status reply identifies neither
-  // the command nor the link channel that triggered it, so correlation comes
-  // from the hub's own airtime history. First enrollment (POWER_CYCLE) does
-  // not know the receiver address and learns it from this reply.
+  // the probe window [first probe air time, last air time + 2 s], before the
+  // session deadline, and no unrelated command aired into the window before
+  // this reply: a status reply identifies neither the command nor the link
+  // channel that triggered it, so correlation comes from airtime ordering.
+  const bool other_aired_into_window = last_other_air_ms != 0 &&
+                                       time_reached_(last_other_air_ms, probe_window_start_ms_) &&
+                                       last_other_air_ms != probe_window_start_ms_ &&
+                                       time_reached_(rx_ms, last_other_air_ms);
   const bool probe_window = probe_window_armed_ && time_reached_(rx_ms, probe_window_start_ms_) &&
-                            time_reached_(probe_accept_until_ms_, rx_ms);
+                            time_reached_(probe_accept_until_ms_, rx_ms) && !other_aired_into_window;
   const bool probe_phase = mode_ == LearnInMode::POWER_CYCLE
                                ? (phase == LearnInState::PROBING || phase == LearnInState::VERIFYING)
                                : confirmed_directions_ == 3;
-  const bool probe_reply = probe_window && !past_deadline && probe_phase && hub_last_aired_was_probe &&
+  const bool probe_reply = probe_window && !past_deadline && probe_phase &&
                            pkt.type == msg_type::STATUS &&
                            (mode_ == LearnInMode::POWER_CYCLE || pkt.src == receiver()) &&
                            pkt.forward_address() == src_addr();
@@ -315,6 +319,12 @@ void LearnInManager::finish_(LearnInState state) {
   if (state != LearnInState::WATCH_MOVEMENT && state != LearnInState::WAIT_UP &&
       state != LearnInState::WAIT_DOWN && state != LearnInState::VERIFYING)
     deadline_armed_.store(false, std::memory_order_relaxed);
+  if (state == LearnInState::ACK_SENT && on_ack_sent_)
+    on_ack_sent_(receiver(), ControlLink::from(hub_src_addr_, hub_channel_));
+  if (state == LearnInState::COMPLETE && on_complete_ && learned_receiver_ != 0)
+    on_complete_(learned_receiver_, ControlLink::from(hub_src_addr_, hub_channel_));
+  if (state == LearnInState::REMOVAL_SENT && on_removal_sent_)
+    on_removal_sent_(ControlLink::from(hub_src_addr_, hub_channel_));
 }
 
 void LearnInManager::begin_probe_() {
@@ -357,10 +367,11 @@ void LearnInManager::on_tx_complete(bool success) {
   if (success) {
     step->retries = 0;
     if (step->phase == LearnInState::PROBING) {
-      // Reply window: from the first copy's air time to 2 s after the last.
-      if (!probe_window_armed_) probe_window_start_ms_ = now;
+      // Reply window from event times: first copy's air time through 2 s after
+      // the last — never the callback's processing time (the main loop may lag).
+      if (!probe_window_armed_) probe_window_start_ms_ = this->last_aired_ms_;
       probe_window_armed_ = true;
-      probe_accept_until_ms_ = now + PROBE_REPLY_WINDOW_MS;
+      probe_accept_until_ms_ = this->last_aired_ms_ + PROBE_REPLY_WINDOW_MS;
     }
     if (++step->sent_packets < packets_per_step_) {
       step->next_attempt_ms = now + packet::button::INTER_PACKET_MS;

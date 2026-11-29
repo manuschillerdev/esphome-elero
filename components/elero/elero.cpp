@@ -44,10 +44,13 @@ void Elero::loop() {
       this->stat_tx_fail_++;
     }
     if (result.client != nullptr) {
-      if (result.success) this->last_aired_client_ = result.client;  // airtime order, not queue order
+      if (result.success) {
+        result.client->last_aired_ms_ = result.aired_ms;  // event time, not callback time
+        if (result.client != &this->learn_in_) this->last_other_air_ms_ = result.aired_ms;
+      }
       result.client->complete_tx_attempt(result.attempt, result.success);
     } else if (result.success) {
-      this->last_aired_client_ = nullptr;  // raw bench transmission
+      this->last_other_air_ms_ = result.aired_ms;  // raw bench transmission
     }
   }
 
@@ -203,6 +206,26 @@ void Elero::setup() {
       this->registry_->init_preferences();
     }
 
+    this->learn_in_.set_on_ack_sent([this](uint32_t receiver, ControlLink link) {
+      auto *cover = this->registry_->find(receiver, DeviceType::COVER);
+      if (cover && !this->registry_->add_control_link(*cover, link))
+        ESP_LOGE(TAG, "Could not save the trained cover link");
+    });
+
+    // First enrollment: register the learned receiver (or add the link to a
+    // cover we already know).
+    this->learn_in_.set_on_complete([this](uint32_t receiver, ControlLink link) {
+      if (this->registry_->complete_first_enrollment(receiver, link) == nullptr)
+        ESP_LOGE(TAG, "Could not save the enrolled receiver 0x%06" PRIx32, receiver);
+    });
+
+    // Removal went out: the model forgets the link wherever it appears.
+    this->learn_in_.set_on_removal_sent([this](ControlLink link) {
+      const size_t changed = this->registry_->forget_control_link(link);
+      ESP_LOGI(TAG, "Forgot link 0x%06" PRIx32 " ch=%u on %zu device(s)",
+               link.transmitter(), link.channel(), changed);
+    });
+
     // Setup all output adapters (MQTT, etc.)
     this->registry_->setup_adapters();
 
@@ -329,7 +352,7 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.cmd = cmd;
   req.client = client;
   req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
-  req.not_after_ms = client != nullptr ? client->tx_not_after_ms() : 0;
+  req.has_deadline = client != nullptr && client->tx_deadline(req.not_after_ms);
   return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
 #else
   return false;
@@ -353,7 +376,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
     ESP_LOGV(TAG_RF, "RX group type=0x45 cnt=%u hop=0x%02x ch=%u src=0x%06" PRIx32 " bwd=0x%06" PRIx32
              " fwd=0x%06" PRIx32 " selectors=[%s] encoded=[%s] decoded=[%s]",
              pkt.cnt, pkt.hop, pkt.channel, pkt.src, pkt.backward_address(), pkt.forward_address(),
-             format_hex_pretty_to(selectors, pkt.raw + packet::pkt_offset::FIRST_DEST, pkt.destination_bytes, ' '),
+             format_hex_pretty_to(selectors, pkt.raw + packet::pkt_offset::FIRST_DEST, pkt.selector_count, ' '),
              format_hex_pretty_to(encoded, pkt.encoded_block(), packet::COMMAND_BLOCK_SIZE, ' '),
              format_hex_pretty_to(decoded, pkt.payload, packet::COMMAND_BLOCK_SIZE, ' '));
   } else {
@@ -365,7 +388,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
   // 0xD4: completion frames; 0xCA: probe replies (functional completion proof
   // on receivers that never send 0xD4). Cheap early-out when no session runs.
   if ((pkt.type == 0xd4 || pkt.type == 0xca) && this->learn_in_.is_active())
-    this->learn_in_.on_receiver_frame(pkt, this->last_aired_client_ == &this->learn_in_);
+    this->learn_in_.on_receiver_frame(pkt, this->last_other_air_ms_);
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
@@ -390,14 +413,23 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
 bool Elero::start_learn_in(const LearnInStartRequest &request) {
   auto saved_link = [this](uint32_t receiver, uint32_t src, uint8_t channel) {
     auto *cover = this->registry_ != nullptr ? this->registry_->find(receiver, DeviceType::COVER) : nullptr;
-    return cover != nullptr && cover->config.src_address == src && cover->config.channel == channel;
+    return cover != nullptr && cover->has_control_link(ControlLink::from(src, channel));
   };
   if (!learn_in_request_allowed(request, this->default_remote_address(), saved_link)) {
     ESP_LOGW(TAG, "Learn-in rejected by admission rules (mode=%u receiver=0x%06" PRIx32 ")",
              static_cast<unsigned>(request.mode), request.receiver);
     return false;
   }
-  return learn_in_.start(request);
+  if (!learn_in_.start(request)) return false;
+  if (request.mode == LearnInMode::AUTO_PAIR && this->registry_) {
+    // The operator supplied an already trained handheld to open standby.
+    auto *cover = this->registry_->find(request.receiver, DeviceType::COVER);
+    if (cover && !this->registry_->add_control_link(*cover, ControlLink::from(request.remote_addr, request.remote_channel))) {
+      learn_in_.cancel();
+      return false;
+    }
+  }
+  return true;
 }
 
 uint32_t Elero::default_remote_address() const {
@@ -414,17 +446,16 @@ uint32_t Elero::default_remote_address() const {
 
 bool Elero::dispatch_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
                              uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2,
-                             uint8_t hop, bool bench_raw) {
+                             uint8_t hop) {
+  // Saved devices always take the registry path, like MQTT and the native API.
+  // Pairing probes another channel through LearnInManager, not through here.
   if (this->registry_ != nullptr) {
     Device *dev = this->registry_->find(dst_addr);
-    if (dev != nullptr && !bench_raw) {
-      // Saved devices take the registry path, like MQTT and the native API.
+    if (dev != nullptr) {
       if (dev->is_cover()) return this->registry_->command_cover(*dev, command);
       if (dev->is_light()) return this->registry_->command_light(*dev, command);
       return dev->sender.enqueue(command);
     }
-    if (dev != nullptr)
-      ESP_LOGW(TAG, "bench_raw: bypassing registry for saved device 0x%06" PRIx32, dst_addr);
   }
   return this->send_raw_command(dst_addr, src_addr, channel, command, payload_1, payload_2, type, type2,
                                 hop, {}, {});

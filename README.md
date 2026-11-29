@@ -50,6 +50,8 @@ Pick a device config for your board:
 
 ### 2. Choose your output adapter
 
+A blind can have links to several remotes. Each link has its own transmitter address and channel. Select one link for gateway commands. Home Assistant shows one cover for that blind. [Control link configuration](docs/CONFIGURATION.md#save-more-than-one-remote-for-a-blind)
+
 Devices always live in NVS and are managed at runtime through the web UI. The adapter only decides how Home Assistant sees them:
 
 **`elero_nvs:`** -- ESPHome native API. Recommended for HA-only setups.

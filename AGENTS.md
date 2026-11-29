@@ -90,6 +90,12 @@ regardless of what any feature is doing. Derived views must be a function
 of configuration and received events only, never of a feature's execution
 history.
 
+### Keep data flow clear and concise
+
+Give each operation one clear path from input to result. Branch only when a
+current requirement calls for different behavior. Do not keep legacy logic
+branches. Remove each replaced path and any state used only to select it.
+
 ### Two Operating Modes
 
 Devices always live in NVS. The modes differ only in how devices surface to Home Assistant.

@@ -11,6 +11,7 @@ import type {
 // This simulates a gateway for UI development, not RF framing/encryption or motor firmware.
 const PORT = Number(process.env.MOCK_PORT ?? 8080)
 const DEFAULT_NAME = 'Mock Elero Gateway'
+const SNAPSHOT_VERSION = 3
 const STEP_MS = 300
 const hex = (value: number, width = 2) => `0x${value.toString(16).padStart(width, '0')}`
 const defaults = { command_up: '0x20', command_down: '0x40', command_stop: '0x10', command_check: '0x00', command_tilt: '0x24' }
@@ -45,7 +46,8 @@ seed({ device_type: 'remote', dst_address: '0x17a753', name: 'Fernbedienung 1' }
 seed({ device_type: 'remote', dst_address: '0x28b864', name: 'Fernbedienung 2' })
 groups.set('grp_terrasse_k8x2p1', { id: 'grp_terrasse_k8x2p1', name: 'Terrasse', device_ids: ['0x313238', '0x413238'] })
 
-function seed(config: DeviceSnapshot): Device {
+function seed(input: DeviceSnapshot): Device {
+  const config = validateDevice(input)
   const device: Device = { config: { enabled: true, ...config }, value: config.device_type === 'cover' ? 0.5 : 0,
     state: config.device_type === 'cover' ? 'stopped' : config.device_type === 'light' ? 'light_off' : 'unknown',
     source: 'unknown', lastSeen: 0, rssi: -70, updatedAt: 1 }
@@ -56,14 +58,26 @@ function address(value: string): string {
   if (!/^0x[\da-f]{1,6}$/i.test(value) || Number(value) === 0) throw new Error('Address must be a nonzero 3-byte hex string')
   return hex(Number(value), 6)
 }
-function validateDevice(input: DeviceSnapshot): DeviceSnapshot {
+function validateDevice(input: DeviceSnapshot, previous?: DeviceSnapshot): DeviceSnapshot {
   const config = { ...input, dst_address: address(input.dst_address) }
   if (config.name && Buffer.byteLength(config.name) > 23) throw new Error('Device name exceeds 23 bytes')
   if (config.device_type !== 'remote') {
-    config.src_address = address(config.src_address ?? '0x000001')
-    config.channel ??= 1
+    config.src_address = address(config.src_address ?? previous?.src_address ?? '0x000001')
+    config.channel ??= previous?.channel ?? 1
     if (!Number.isInteger(config.channel) || config.channel < 1 || config.channel > 255) throw new Error('Channel must be 1..255')
   }
+  if (config.device_type === 'cover') {
+    const route = { src_address: config.src_address!, channel: config.channel! }
+    const links = input.links ?? [route, ...(previous?.links ?? [])]
+    const unique = new Map<string, typeof route>()
+    for (const link of links) {
+      const src = address(link.src_address)
+      if (!Number.isInteger(link.channel) || link.channel < 1 || link.channel > 255) throw new Error('Invalid link channel')
+      unique.set(src + '/' + link.channel, { src_address: src, channel: link.channel })
+    }
+    if (!unique.delete(route.src_address + '/' + route.channel)) throw new Error('Missing selected route in links')
+    config.links = [route, ...[...unique.values()].sort((a, b) => a.src_address.localeCompare(b.src_address) || a.channel - b.channel)]
+  } else if (input.links !== undefined) throw new Error('Only covers have control links')
   for (const key of ['open_duration_ms', 'close_duration_ms', 'dim_duration_ms'] as const) {
     const value = config[key]
     if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 0xffffffff)) throw new Error(`Invalid ${key}`)
@@ -80,7 +94,7 @@ function configEvent(device: Device): DeviceUpsertedData {
   if (c.device_type === 'remote') return common
   const rf = { ...common, channel: c.channel ?? 1, remote: c.src_address ?? '0x000001', enabled: c.enabled ?? true }
   if (c.device_type === 'light') return { ...rf, dim_ms: c.dim_duration_ms ?? 0 }
-  return { ...rf, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
+  return { ...rf, links: c.links, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
     supports_tilt: c.supports_tilt ?? false, movement_mode: c.movement_mode ?? 'standard', tilt_mode: c.tilt_mode ?? 'preset', ...Object.fromEntries(Object.keys(defaults).map(key => [key, c[key as keyof DeviceSnapshot] ?? defaults[key as keyof typeof defaults]])) }
 }
 function isReceiverEvent(state: RfStateName) {
@@ -241,8 +255,8 @@ function find(value: string, type?: DeviceType): Device {
   return d
 }
 function upsert(input: DeviceSnapshot, preserveCommands = false): boolean {
-  const c = validateDevice(input)
-  const existing = devices.get(c.dst_address)
+  const existing = devices.get(address(input.dst_address))
+  const c = validateDevice(input, preserveCommands ? existing?.config : undefined)
   if (existing && existing.config.device_type !== c.device_type) throw new Error('Address already belongs to a different device type')
   if (!existing && devices.size >= 48) throw new Error('No free device slot')
   if (preserveCommands && existing?.config.device_type === 'cover') {
@@ -274,7 +288,7 @@ function removeGroup(id: string) {
   publishedGroups.delete(id); broadcast('group_removed', { id })
 }
 function backup(): ConfigSnapshot {
-  return { snapshot_version: 2, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
+  return { snapshot_version: SNAPSHOT_VERSION, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
     hub: { name_override: nameOverride }, devices: [...devices.values()].map(d => ({ ...d.config })),
     groups: [...groups.values()].map(g => ({ ...g, device_ids: [...g.device_ids] })) }
 }
@@ -286,7 +300,7 @@ function hubName(name: string): boolean {
   return changed
 }
 function restore(s: ConfigSnapshot): ImportResult {
-  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > 2) throw new Error('Unsupported snapshot_version')
+  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > SNAPSHOT_VERSION) throw new Error('Unsupported snapshot_version')
   const result: ImportResult = { added: 0, updated: 0, skipped: 0, groups_added: 0, groups_updated: 0, groups_skipped: 0, hub_applied: false, errors: [] }
   if (s.hub.name_override !== undefined) result.hub_applied = hubName(s.hub.name_override)
   s.devices.forEach((d, index) => {

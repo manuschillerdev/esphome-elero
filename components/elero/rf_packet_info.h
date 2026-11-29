@@ -19,6 +19,7 @@ struct RfPacketInfo {
   bool raw_only{false};
   uint8_t destination_bytes{0};  ///< Wire width of the validated list, including P1 selector padding.
   uint8_t num_address_dests{0};
+  uint8_t selector_count{0};  ///< Validated selector list length (selector envelopes only)
   uint32_t dst_addrs[packet::ELERO_MAX_ADDRESS_DESTS]{};
   uint8_t channel;
   uint8_t type;           ///< Message type byte (0x6a=command, 0xca=status, etc.)

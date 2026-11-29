@@ -38,8 +38,12 @@ class TxClient {
   bool is_current_tx_attempt(uint32_t attempt) const { return this->tx_attempt_.load() == attempt; }
   /// Expiry for queued work, captured by the hub as request data at queue time
   /// (Core 1). The radio task enforces it without calling into the client.
-  /// 0 = no expiry.
-  virtual uint32_t tx_not_after_ms() const { return 0; }
+  /// @return true when a deadline applies (not_after_ms is set)
+  virtual bool tx_deadline(uint32_t &not_after_ms) const { return false; }
+  /// Air time of this client's latest successful transmission, written by the
+  /// hub before the completion callback. Correlation decisions must use this
+  /// event time, never the callback's processing time.
+  uint32_t last_aired_ms_{0};
   void complete_tx_attempt(uint32_t attempt, bool success) {
     if (!this->is_current_tx_attempt(attempt)) return;
     this->invalidate_tx_attempt();  // Consume before invoking a reentrant callback.

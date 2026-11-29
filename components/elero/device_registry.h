@@ -17,6 +17,7 @@
 #include "esphome/core/preferences.h"
 #include <array>
 #include <concepts>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -65,8 +66,20 @@ class DeviceRegistry {
 
     /// Add or update a device with NVS persistence.
     /// If address+type already exists, updates config.
-    /// Returns pointer to the device slot, or nullptr if no free slot.
-    Device *upsert(const NvsDeviceConfig &config);
+    /// An omitted link set keeps all known links. An explicit set replaces them.
+    Device *upsert(const NvsDeviceConfig &config, std::optional<ControlLinks> links = std::nullopt);
+    bool add_control_link(Device &cover, ControlLink link);
+    bool remove_control_link(Device &cover, ControlLink link);
+
+    /// First enrollment completed: register the learned receiver, or add the
+    /// link to the cover we already know. Returns the device, nullptr on failure.
+    Device *complete_first_enrollment(uint32_t receiver, ControlLink link);
+
+    /// Forget a link wherever it appears (after the RF removal command).
+    /// Promotes the first remaining link when the forgotten one was the
+    /// selected route; a sole link stays as a dead route with a warning, so
+    /// the operator can see what broke. Returns the number of devices changed.
+    size_t forget_control_link(ControlLink link);
 
     /// Remove a device by address and type. Returns true if found and removed.
     bool remove(uint32_t address, DeviceType type);
@@ -198,16 +211,6 @@ class DeviceRegistry {
     static constexpr size_t max_devices() { return MAX_DEVICES; }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // PERSISTENCE
-    // ═════════════════════════════════════════════════════════════════════════
-
-    /// Persist a single device to NVS.
-    void persist(Device &dev, size_t slot_idx);
-
-    /// Persist a device (finds slot index automatically).
-    void persist(Device &dev);
-
-    // ═════════════════════════════════════════════════════════════════════════
     // HUB-LEVEL CONFIG (user-overridable hub display name)
     // ═════════════════════════════════════════════════════════════════════════
 
@@ -242,8 +245,7 @@ class DeviceRegistry {
     bool nvs_enabled_{false};
     HubMode mode_{HubMode::NATIVE};
 
-    // NVS preference handles (one per slot)
-    ESPPreferenceObject prefs_[MAX_DEVICES]{};
+    std::array<bool, MAX_DEVICES> unreadable_slots_{};
     ESPPreferenceObject group_prefs_[MAX_GROUPS]{};
     bool prefs_initialized_{false};
 

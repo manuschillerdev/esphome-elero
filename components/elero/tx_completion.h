@@ -10,6 +10,7 @@ struct TxResult {
   TxClient *client{nullptr};  ///< nullptr for fire-and-forget (raw TX)
   bool success{false};
   uint32_t attempt{0};
+  uint32_t aired_ms{0};       ///< when the driver confirmed transmission (success only)
 };
 
 /// RF-task-owned completion slot. A full Core 1 queue pauses new TX admission,

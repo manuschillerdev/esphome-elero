@@ -81,11 +81,11 @@ class Elero : public Component, private RfTransportPort {
   [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request);
   /// The hub's own gateway identity (MAC-derived). Pairing operates under it.
   [[nodiscard]] uint32_t default_remote_address() const;
-  /// Route a device command: saved devices go through the registry (like MQTT
-  /// and the native API); bench_raw forces a raw send and logs a warning.
+  /// Route a device command: saved devices always go through the registry
+  /// (like MQTT and the native API); unknown addresses take the raw bench path.
   [[nodiscard]] bool dispatch_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
                                       uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2,
-                                      uint8_t hop, bool bench_raw);
+                                      uint8_t hop);
   [[nodiscard]] bool confirm_learn_in_up() { return learn_in_.confirm_up(); }
   [[nodiscard]] bool confirm_learn_in_down() { return learn_in_.confirm_down(); }
   void cancel_learn_in() { learn_in_.cancel(); }
@@ -196,7 +196,7 @@ class Elero : public Component, private RfTransportPort {
   TaskHandle_t rf_task_handle_{nullptr};
   QueueHandle_t rx_queue_handle_{nullptr};       ///< RF task -> main loop: RfPacketInfo
   QueueHandle_t tx_queue_handle_{nullptr};       ///< Main loop -> RF task: RfTaskRequest
-  const TxClient *last_aired_client_{nullptr};   ///< Latest transmission on air (completion order)
+  uint32_t last_other_air_ms_{0};                ///< Air time of the latest non-learn-in TX
   QueueHandle_t tx_done_queue_handle_{nullptr};  ///< RF task -> main loop: TxResult
 #endif
 };

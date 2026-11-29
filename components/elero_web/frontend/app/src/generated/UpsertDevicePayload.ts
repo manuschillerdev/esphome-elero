@@ -1,3 +1,4 @@
+import {ControlLink} from './ControlLink';
 import {DeviceType} from './DeviceType';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
@@ -7,6 +8,10 @@ import {CoverTiltMode} from './CoverTiltMode';
  * Only available when `crud` is `true` in the config event.
  */
 interface UpsertDevicePayload {
+  /**
+   * Configured links for this cover, including the selected command route.
+   */
+  'links'?: ControlLink[];
   'type': 'upsert_device';
   /**
    * Type of device (cover, light, or remote control)

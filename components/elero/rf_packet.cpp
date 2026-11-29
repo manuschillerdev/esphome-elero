@@ -43,6 +43,7 @@ optional<RfPacketInfo> RfPacketInfo::decode(const uint8_t *buf, size_t buf_len) 
   pkt.encrypted_block = r.encrypted_block;
   pkt.prefix_offset = r.prefix_offset;
   pkt.tail_offset = r.tail_offset;
+  pkt.selector_count = r.valid && uses_one_byte_selector_envelope(r.type) ? r.num_dests : 0;
   memcpy(pkt.payload, r.payload, sizeof(pkt.payload));
   pkt.trailing_length = r.trailing.length;
 

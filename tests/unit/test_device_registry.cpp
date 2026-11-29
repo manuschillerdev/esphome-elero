@@ -92,6 +92,7 @@ constexpr float DATA = 0.0f;
 
 #include "elero/rf_packet.cpp"
 #include "elero_web/rf_json.h"
+#include "elero_web/control_links_json.h"
 #include "elero/cover_sm.cpp"
 #include "elero/light_sm.cpp"
 #include "elero/state_snapshot.cpp"
@@ -1112,6 +1113,228 @@ static NvsDeviceConfig make_cover_config_ch(uint32_t addr, uint8_t channel,
     cfg.close_duration_ms = 10000;
     strncpy(cfg.name, name, NVS_NAME_MAX - 1);
     return cfg;
+}
+
+TEST_F(DeviceRegistryTest, LegacyCoverRetainsRouteAndIndependentRemoteLinksAcrossRestart) {
+    auto cfg = make_cover_config_ch(0xA00001, 1);
+    cfg.src_address = 0xB00001;
+    const ControlLink b = ControlLink::from(cfg.src_address, 1);
+    const ControlLink c = ControlLink::from(0xC00002, 2);
+    const ControlLink d = ControlLink::from(0xD00003, 3);
+    ASSERT_TRUE(preferences_.make_preference<NvsDeviceConfig>(esphome::fnv1_hash("elero_device")).save(&cfg));
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    auto *cover = registry_.find(cfg.dst_address, DeviceType::COVER);
+    ASSERT_NE(cover, nullptr);
+    EXPECT_TRUE(cover->has_control_link(b));
+    ASSERT_TRUE(registry_.add_control_link(*cover, c));
+    ASSERT_TRUE(registry_.add_control_link(*cover, d));
+    ASSERT_TRUE(registry_.add_control_link(*cover, c));
+    EXPECT_EQ(cover->additional_links.size(), 2u);
+    EXPECT_EQ(cover->command_link(), b);
+    // A legacy client sends only the scalar route and a new name.
+    auto invalid = cfg;
+    invalid.channel = 0;
+    EXPECT_EQ(registry_.upsert(invalid), nullptr);
+    cfg.set_name("Renamed blind");
+    ASSERT_EQ(registry_.upsert(cfg), cover);
+
+    DeviceRegistry restored;
+    restored.set_nvs_enabled(true);
+    restored.restore_all();
+    ASSERT_EQ(restored.count_active(DeviceType::COVER), 1u);
+    auto *saved = restored.find(cfg.dst_address, DeviceType::COVER);
+    ASSERT_NE(saved, nullptr);
+    EXPECT_STREQ(saved->config.name, "Renamed blind");
+    EXPECT_TRUE(saved->has_control_link(c));
+    EXPECT_TRUE(saved->has_control_link(d));
+    ASSERT_TRUE(restored.command_cover(*saved, pkt::command::STOP));
+    const auto commands = drain_commands(*saved);
+    ASSERT_FALSE(commands.empty());
+    EXPECT_EQ(commands.front().src_addr, b.transmitter());
+    EXPECT_EQ(commands.front().channel, b.channel());
+
+    // A second blind can share the same transmitter and channel.
+    auto other = cfg;
+    other.dst_address++;
+    auto *peer = restored.upsert(other);
+    ASSERT_NE(peer, nullptr);
+    ASSERT_TRUE(restored.add_control_link(*peer, c));
+    ASSERT_TRUE(restored.remove_control_link(*saved, c));
+    ASSERT_TRUE(restored.remove_control_link(*saved, c));
+    EXPECT_FALSE(restored.remove_control_link(*saved, b));
+    DeviceRegistry again;
+    again.set_nvs_enabled(true);
+    again.restore_all();
+    saved = again.find(cfg.dst_address, DeviceType::COVER);
+    peer = again.find(other.dst_address, DeviceType::COVER);
+    ASSERT_NE(saved, nullptr);
+    ASSERT_NE(peer, nullptr);
+    EXPECT_FALSE(saved->has_control_link(c));
+    EXPECT_TRUE(saved->has_control_link(d));
+    EXPECT_TRUE(peer->has_control_link(c));
+}
+
+TEST_F(DeviceRegistryTest, StartupMigrationResumesAndKeepsDeletedBlindsDeleted) {
+    const uint32_t key = esphome::fnv1_hash("elero_device");
+    auto first = make_cover_config_ch(0xa00001, 1);
+    auto second = make_cover_config_ch(0xa00002, 2);
+    auto first_legacy = preferences_.make_preference<NvsDeviceConfig>(key);
+    auto second_legacy = preferences_.make_preference<NvsDeviceConfig>(key + 1);
+    ASSERT_TRUE(first_legacy.save(&first));
+    ASSERT_TRUE(second_legacy.save(&second));
+    // Simulate a reset after one slot was committed on the first boot.
+    ASSERT_TRUE(DeviceRecordStore::save(0, first, {}));
+    const auto committed = preferences_.blobs.at("v1_0");
+    preferences_.fail_blob_save = true;
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    ASSERT_EQ(registry_.count_active(), 2u);
+    ASSERT_EQ(preferences_.blobs.count("v1_1"), 0u);
+    preferences_.fail_blob_save = false;
+    DeviceRegistry retry;
+    retry.set_nvs_enabled(true);
+    retry.restore_all();
+    ASSERT_EQ(preferences_.blobs.count("v1_1"), 1u);
+    ASSERT_EQ(preferences_.blobs.at("v1_0"), committed);
+    ASSERT_TRUE(retry.remove(first.dst_address, DeviceType::COVER));
+    DeviceRegistry reboot;
+    reboot.set_nvs_enabled(true);
+    reboot.restore_all();
+    ASSERT_EQ(reboot.count_active(), 1u);
+    EXPECT_EQ(reboot.find(first.dst_address, DeviceType::COVER), nullptr);
+    auto *survivor = reboot.find(second.dst_address, DeviceType::COVER);
+    ASSERT_NE(survivor, nullptr);
+    EXPECT_EQ(survivor->command_link(), ControlLink::from(second.src_address, 2));
+    NvsDeviceConfig original{};
+    ASSERT_TRUE(first_legacy.load(&original));
+    EXPECT_EQ(original.dst_address, first.dst_address);
+}
+
+TEST_F(DeviceRegistryTest, CompleteFirstEnrollmentCreatesCoverWithLearnedLink) {
+    Device *dev = registry_.complete_first_enrollment(0x112233, ControlLink::from(0xCB52A4, 1));
+    ASSERT_NE(dev, nullptr);
+    EXPECT_EQ(dev->config.dst_address, 0x112233u);
+    EXPECT_EQ(dev->command_link(), ControlLink::from(0xCB52A4, 1));
+    EXPECT_TRUE(dev->has_control_link(ControlLink::from(0xCB52A4, 1)));
+    EXPECT_EQ(registry_.find(0x112233, DeviceType::COVER), dev);
+}
+
+TEST_F(DeviceRegistryTest, CompleteFirstEnrollmentAddsLinkToKnownCover) {
+    Device *cover = registry_.upsert(make_cover_config(0x112233));  // route 0xF0D008 ch4
+    ASSERT_NE(cover, nullptr);
+    Device *same = registry_.complete_first_enrollment(0x112233, ControlLink::from(0xCB52A4, 1));
+    EXPECT_EQ(same, cover);  // no duplicate device
+    EXPECT_EQ(cover->command_link(), ControlLink::from(0xF0D008, 4));  // route preserved
+    EXPECT_TRUE(cover->has_control_link(ControlLink::from(0xCB52A4, 1)));
+}
+
+TEST_F(DeviceRegistryTest, ForgetControlLinkRemovesItEverywhere) {
+    Device *a = registry_.upsert(make_cover_config(0x111111, "A"));
+    Device *b = registry_.upsert(make_cover_config(0x222222, "B"));
+    ASSERT_NE(a, nullptr); ASSERT_NE(b, nullptr);
+    const auto shared = ControlLink::from(0xCB52A4, 1);
+    ASSERT_TRUE(registry_.add_control_link(*a, shared));
+    ASSERT_TRUE(registry_.add_control_link(*b, shared));
+    EXPECT_EQ(registry_.forget_control_link(shared), 2u);
+    EXPECT_FALSE(a->has_control_link(shared));
+    EXPECT_FALSE(b->has_control_link(shared));
+    // Routes were untouched (both covers keep their own command links).
+    EXPECT_EQ(a->command_link(), ControlLink::from(0xF0D008, 4));
+    EXPECT_EQ(b->command_link(), ControlLink::from(0xF0D008, 4));
+}
+
+TEST_F(DeviceRegistryTest, ForgetControlLinkPromotesAlternateRoute) {
+    Device *cover = registry_.upsert(make_cover_config(0x112233));
+    ASSERT_NE(cover, nullptr);
+    ASSERT_TRUE(registry_.add_control_link(*cover, ControlLink::from(0xCB52A4, 1)));
+    const auto route = cover->command_link();
+    EXPECT_EQ(registry_.forget_control_link(route), 1u);
+    EXPECT_EQ(cover->command_link(), ControlLink::from(0xCB52A4, 1));  // promoted
+    EXPECT_FALSE(cover->has_control_link(route));
+}
+
+TEST_F(DeviceRegistryTest, ForgetControlLinkKeepsSoleRouteVisible) {
+    Device *cover = registry_.upsert(make_cover_config(0x112233));
+    ASSERT_NE(cover, nullptr);
+    const auto sole = cover->command_link();
+    EXPECT_EQ(registry_.forget_control_link(sole), 0u);  // nothing persisted
+    EXPECT_EQ(cover->command_link(), sole);              // dead route stays visible
+}
+
+TEST_F(DeviceRegistryTest, ExplicitRouteEditsAndBackupRoundTripPreserveLinks) {
+    auto cfg = make_cover_config_ch(0xA00001, 1);
+    cfg.src_address = 0xB00001;
+    const auto b = ControlLink::from(cfg.src_address, cfg.channel);
+    ASSERT_NE(registry_.upsert(cfg), nullptr);
+    cfg.src_address = 0xC00002; cfg.channel = 2;
+    ASSERT_NE(registry_.upsert(cfg), nullptr);
+    const auto c = ControlLink::from(cfg.src_address, cfg.channel);
+    cfg.src_address = 0xD00003; cfg.channel = 3;
+    const auto d = ControlLink::from(cfg.src_address, cfg.channel);
+    auto *cover = registry_.upsert(cfg);
+    ASSERT_NE(cover, nullptr);
+    EXPECT_TRUE(cover->has_control_link(b));
+    EXPECT_TRUE(cover->has_control_link(c));
+    EXPECT_EQ(cover->command_link(), d);
+
+    JsonDocument backup;
+    write_control_links(backup.to<JsonObject>(), *cover);
+    std::string wire;
+    serializeJson(backup, wire);
+    JsonDocument incoming;
+    ASSERT_FALSE(deserializeJson(incoming, wire));
+    std::optional<ControlLinks> links;
+    std::string error;
+    ASSERT_TRUE(read_control_links(incoming.as<JsonObject>(), cfg, links, error)) << error;
+    ASSERT_TRUE(links);
+    ASSERT_EQ(links->size(), 3u);
+    DeviceRegistry imported;
+    cover = imported.upsert(cfg, links);
+    ASSERT_NE(cover, nullptr);
+    EXPECT_TRUE(cover->has_control_link(b));
+    EXPECT_TRUE(cover->has_control_link(c));
+    EXPECT_EQ(cover->command_link(), d);
+    links->erase(std::find(links->begin(), links->end(), d));
+    EXPECT_EQ(imported.upsert(cfg, links), nullptr);
+    EXPECT_EQ(cover->command_link(), d);
+
+    incoming["links"][0]["channel"] = 256;
+    EXPECT_FALSE(read_control_links(incoming.as<JsonObject>(), cfg, links, error));
+
+    // Restore a single-route backup over this cover. The backup is authoritative.
+    incoming.remove("links");
+    ASSERT_TRUE(read_control_links(incoming.as<JsonObject>(), cfg, links, error));
+    ASSERT_EQ(imported.upsert(cfg, snapshot_control_links(cfg, std::move(links))), cover);
+    EXPECT_EQ(cover->control_links(), ControlLinks{d});
+}
+
+TEST_F(DeviceRegistryTest, FailedLinkWriteAndReusedSlotKeepTheirOwnConfiguration) {
+    registry_.set_nvs_enabled(true);
+    registry_.init_preferences();
+    auto *cover = add_cover();
+    ASSERT_NE(cover, nullptr);
+    const auto link = ControlLink::from(0xBACA01, 3);
+    preferences_.fail_blob_save = true;
+    EXPECT_FALSE(registry_.add_control_link(*cover, link));
+    EXPECT_FALSE(cover->has_control_link(link));
+    preferences_.fail_blob_save = false;
+    ASSERT_TRUE(registry_.add_control_link(*cover, link));
+    const auto address = cover->config.dst_address;
+    ASSERT_TRUE(registry_.remove(address, DeviceType::COVER));
+    DeviceRegistry restored;
+    restored.set_nvs_enabled(true);
+    restored.restore_all();
+    EXPECT_EQ(restored.count_active(), 0u);
+    auto *replacement = restored.upsert(make_cover_config_ch(address + 1, 2));
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_FALSE(replacement->has_control_link(link));
+    DeviceRegistry again;
+    again.set_nvs_enabled(true);
+    again.restore_all();
+    EXPECT_EQ(again.find(address, DeviceType::COVER), nullptr);
+    ASSERT_NE(again.find(address + 1, DeviceType::COVER), nullptr);
+    EXPECT_FALSE(again.find(address + 1, DeviceType::COVER)->has_control_link(link));
 }
 
 TEST_F(DeviceRegistryTest, CommandGroup_TwoCovers_EnqueuesAndNotifies) {

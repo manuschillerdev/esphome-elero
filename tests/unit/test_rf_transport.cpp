@@ -105,6 +105,7 @@ class RfTransportTest : public ::testing::Test {
 TEST_F(RfTransportTest, ExpiredRequestIsDroppedWithoutTransmitting) {
   Client client;
   port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
   port.requests.back().not_after_ms = time.millis() + 100;
 
   time.advance(99);
@@ -114,12 +115,28 @@ TEST_F(RfTransportTest, ExpiredRequestIsDroppedWithoutTransmitting) {
   EXPECT_EQ(port.completions.size(), 1u);
 
   port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
   port.requests.back().not_after_ms = time.millis() + 50;
   time.advance(51);  // expired while queued
   transport.step(port);
   EXPECT_EQ(radio.sent.size(), 1u);  // zero transmissions for the expired request
   transport.step(port);
   EXPECT_EQ(port.completions.size(), 1u);  // and no completion callback
+}
+
+TEST_F(RfTransportTest, WrappedDeadlineIsStillADeadline) {
+  Client client;
+  time.current_time = UINT32_MAX - 10;
+  port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
+  port.requests.back().not_after_ms = time.millis() + 5;  // wraps to 4
+  time.advance(6);  // past the wrapped deadline
+  transport.step(port);
+  EXPECT_TRUE(radio.sent.empty());
+  // No deadline: sends at any time.
+  port.request_tx(&client, {});
+  transport.step(port);
+  EXPECT_EQ(radio.sent.size(), 1u);
 }
 
 TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {

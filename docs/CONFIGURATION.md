@@ -111,6 +111,30 @@ flash, then add devices through the web UI:
 
 To restore from a backup (or migrate from older YAML): Hub → Backup & Restore → **Restore from backup**.
 
+### Save more than one remote for a blind
+
+Each blind has one receiver address and one device in Home Assistant. A control link contains a transmitter address and a channel on that transmitter. The same transmitter and channel can control several blinds.
+
+Use the WebSocket command `upsert_device` to save the links for a cover. This example adds three links to blind A. The gateway uses remote B on channel 1 for its commands.
+
+```json
+{
+  "type": "upsert_device",
+  "device_type": "cover",
+  "dst_address": "0xa00001",
+  "src_address": "0xb00001",
+  "channel": 1,
+  "name": "Blind A",
+  "links": [
+    {"src_address": "0xb00001", "channel": 1},
+    {"src_address": "0xc00002", "channel": 2},
+    {"src_address": "0xd00003", "channel": 3}
+  ]
+}
+```
+
+An explicit `links` list replaces the saved links for that blind. Include the selected command route in the list. To remove remote C, omit its entry. To select D and remove B, set the outer `src_address` and `channel` to D and 3 in the same request and omit B from the list. An `upsert_device` request that omits `links` keeps the known links. Restoring a backup replaces the listed blind’s links with the set in the backup. An edit to the hub changes its configuration. Physical pairing and removal require a radio command.
+
 ### Pair with a remote that already controls the motor
 
 Use one spare receiver and a hand transmitter that already controls it. Leave motor power on. Use a gateway channel that no other receiver has learned. The physical motor test is pending.
@@ -119,7 +143,7 @@ Use one spare receiver and a hand transmitter that already controls it. Leave mo
 2. Open **Hub → Learn-In**. Use the hand transmitter to put the receiver into programming standby. On a TempoTel 2 or LumeroTel 2, hold UP, DOWN and P together for three seconds on the paired channel. If a saved channel on this gateway already controls the receiver, you can instead select **Open standby with a paired gateway channel**. Check the receiver response.
 3. Select **Pair with the receiver in standby**. Enter the receiver address and the spare gateway channel. Record the virtual remote address shown. Start pairing. Press **Confirm UP movement** as upward travel starts and **Confirm DOWN movement** as downward travel starts. For the TempoTel 2 procedure, confirm each direction within one second of the start of that movement.
 4. Wait for **Ack Sent**. This records the gateway's reply to the receiver's completion packet.
-5. For control and removal, the saved cover must use the gateway's virtual remote address and spare channel. On a spare gateway you can set these fields in a copy of its own downloaded backup. In the cover entry under `devices`, set `dst_address` to the receiver, `src_address` to the gateway address and `channel` to the spare channel. Use **Hub → Backup & Restore → Restore from backup** to apply the copy. Saving a device record does not program the receiver.
+5. To send movement commands through the new gateway link, select it as the command route. In a backup, set the cover's `src_address` and `channel` to the gateway address and spare channel. Include the gateway link and each hand transmitter in `links`. Restore the backup. The hub can use any saved gateway link for standby and removal through the WebSocket API.
 6. Verify pairing by moving and stopping the motor from the new gateway channel. Verify that the original hand transmitter can still move and stop it.
 7. After the movement test passes, select **Remove a gateway channel from receivers**. Select the saved test cover. Read the list of saved receivers before confirming. Any receiver in range that learned this gateway address and channel can lose the link. **Removal Sent** records transmission. Repeat the same movement command from the spare channel. It should have no effect. Then check that the original transmitter still moves and stops the motor.
 

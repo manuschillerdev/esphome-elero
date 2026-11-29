@@ -902,11 +902,29 @@ components:
           description: FREQ0 register (hex string). 0x7a = 868.35 MHz, 0xc0 = 868.95 MHz.
           examples: ["0x7a"]
 
+    ControlLink:
+      type: object
+      additionalProperties: false
+      required: [src_address, channel]
+      properties:
+        src_address:
+          type: string
+          description: 24-bit transmitter address.
+          examples: ["0xb42f01"]
+        channel:
+          type: integer
+          minimum: 1
+          maximum: 255
     BlindConfig:
       type: object
       additionalProperties: false
       required: [address, name, channel, remote, open_ms, close_ms, poll_ms, supports_tilt, enabled]
       properties:
+        links:
+          type: array
+          description: Configured links for this cover, including the selected command route.
+          items:
+            $ref: "#/components/schemas/ControlLink"
         address:
           type: string
           description: 3-byte destination address (hex string)
@@ -1223,6 +1241,11 @@ components:
         Fields vary by device_type: covers include open_ms/close_ms/poll_ms/supports_tilt,
         lights include dim_ms, remotes have only address/device_type/name.
       properties:
+        links:
+          type: array
+          description: Configured links for this cover, including the selected command route.
+          items:
+            $ref: "#/components/schemas/ControlLink"
         address:
           type: string
           description: 3-byte device address (hex string)
@@ -1532,6 +1555,11 @@ components:
         identifies the device. All other fields are updateable.
         Only available when `crud` is `true` in the config event.
       properties:
+        links:
+          type: array
+          description: Configured links for this cover, including the selected command route.
+          items:
+            $ref: "#/components/schemas/ControlLink"
         type:
           type: string
           const: upsert_device
@@ -1783,10 +1811,8 @@ components:
         snapshot_version:
           type: integer
           description: |
-            Snapshot envelope version (currently 2). Must match the C++
-            `SNAPSHOT_VERSION` const in `components/elero_web/elero_web_server.cpp` —
-            the import handler rejects newer values it doesn't recognise.
-          examples: [2]
+            The hub exports version 3. It can import versions 1, 2, and 3.
+          examples: [3]
         exported_at:
           type: integer
           description: Timestamp (millis() since boot on the source device) when exported.
@@ -1842,6 +1868,11 @@ components:
         hex strings (e.g., "0xa831e5"); the import handler accepts both
         hex strings and decimal integers for backward compatibility.
       properties:
+        links:
+          type: array
+          description: Configured links for this cover, including the selected command route.
+          items:
+            $ref: "#/components/schemas/ControlLink"
         device_type:
           $ref: "#/components/schemas/DeviceType"
         dst_address:

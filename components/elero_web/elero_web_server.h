@@ -105,7 +105,7 @@ class EleroWebServer : public Component, public OutputAdapter {
   void handle_learn_in_cancel_(struct mg_connection *c);
 
   /// Serialize one device's NvsDeviceConfig into a `DeviceSnapshot` JSON object.
-  void build_device_snapshot_(const NvsDeviceConfig &cfg, JsonObject out);
+  void build_device_snapshot_(const Device &dev, JsonObject out);
   static void build_cover_commands_(const NvsDeviceConfig &cfg, JsonObject out);
   /// Build the full `ConfigSnapshot` envelope for the current registry state.
   std::string build_config_snapshot_json_();

@@ -1,13 +1,16 @@
 #pragma once
 
 #include <cinttypes>
+#include "control_link.h"
 #include "elero_packet.h"
 #include "rf_packet_info.h"
 #include "time_provider.h"
 #include "tx_client.h"
 #include "esphome/core/log.h"
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #ifdef UNIT_TEST
@@ -99,14 +102,22 @@ const char *learn_in_state_str(LearnInState state);
 
 class LearnInManager : public TxClient {
  public:
+  using AckSentCallback = std::function<void(uint32_t receiver, ControlLink link)>;
+  void set_on_ack_sent(AckSentCallback callback) { on_ack_sent_ = std::move(callback); }
+  /// First enrollment (POWER_CYCLE) completed; carries the learned receiver address.
+  using CompleteCallback = std::function<void(uint32_t learned_receiver, ControlLink link)>;
+  void set_on_complete(CompleteCallback callback) { on_complete_ = std::move(callback); }
+  /// The RF removal command went out for this link; receivers in range dropped it.
+  using RemovalSentCallback = std::function<void(ControlLink link)>;
+  void set_on_removal_sent(RemovalSentCallback callback) { on_removal_sent_ = std::move(callback); }
   [[nodiscard]] bool start(const LearnInStartRequest &request);
   [[nodiscard]] bool confirm_up();
   [[nodiscard]] bool confirm_down();
   void cancel();
   /// Consumes the decoder's validated event; never re-reads the wire layout.
-  /// @param hub_last_aired_was_probe false if another command aired after the
-  ///        probe (the reply then belongs to that command, not the probe)
-  void on_receiver_frame(const RfPacketInfo &pkt, bool hub_last_aired_was_probe);
+  /// @param last_other_air_ms air time of the hub's latest non-probe
+  ///        transmission; a reply that followed it is not probe evidence
+  void on_receiver_frame(const RfPacketInfo &pkt, uint32_t last_other_air_ms);
   [[nodiscard]] uint32_t receiver() const { return command_.dst_addr; }
   [[nodiscard]] LearnInMode mode() const { return mode_; }
 
@@ -148,10 +159,10 @@ class LearnInManager : public TxClient {
   /// radio task picks the request up before the main loop reports the timeout.
   /// Queued learn-in work expires with the session; the radio task enforces
   /// this request data without calling back into the manager.
-  uint32_t tx_not_after_ms() const override {
-    return deadline_armed_.load(std::memory_order_relaxed)
-               ? session_deadline_ms_.load(std::memory_order_relaxed)
-               : 0;
+  bool tx_deadline(uint32_t &not_after_ms) const override {
+    if (!deadline_armed_.load(std::memory_order_relaxed)) return false;
+    not_after_ms = session_deadline_ms_.load(std::memory_order_relaxed);
+    return true;
   }
 
   [[nodiscard]] LearnInState state() const;
@@ -180,6 +191,9 @@ class LearnInManager : public TxClient {
   /// the gateway proves the receiver learned the link (some receivers never
   /// send the documented 0xD4 completion frame).
   void begin_probe_();
+  AckSentCallback on_ack_sent_;
+  CompleteCallback on_complete_;
+  RemovalSentCallback on_removal_sent_;
   LearnInMode mode_{LearnInMode::POWER_CYCLE};
   std::atomic<uint32_t> session_deadline_ms_{0};  ///< read by the radio task
   std::atomic<bool> deadline_armed_{false};       ///< armed until a terminal state
