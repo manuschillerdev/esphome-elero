@@ -81,6 +81,11 @@ class DeviceRegistry {
     bool select_control_link(Device &cover, ControlLink link);
     bool forget_control_link(Device &cover, ControlLink link);
 
+    /// Find saved receivers whose links match this transmitter and channel.
+    [[nodiscard]] std::vector<uint32_t> receivers_using_link(ControlLink link) const;
+    /// True if a cover needs this link for an intermediate target or queued STOP.
+    [[nodiscard]] bool link_needed_for_cover_stop(ControlLink link) const;
+
     static constexpr const char *SELECT_ROUTE_MESSAGE = "Select a default remote for this cover";
 
     /// Remove a device by address and type. Returns true if found and removed.

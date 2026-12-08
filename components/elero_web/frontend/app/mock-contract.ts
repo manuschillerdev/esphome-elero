@@ -8,6 +8,7 @@ import type {
   LearnInConfirmUpPayload, LearnInConfirmDownPayload, LearnInCancelPayload, PairGatewayStartPayload, PairGatewayActionPayload,
   ConfigData, RfData, DeviceUpsertedData, CrudEventData, GroupConfig,
   GroupRemovedData, GroupStateData, StateChangedData, ErrorData, HubConfigEventData,
+  ForgetLinkPayload, RemoveChannelPayload, ChannelRemovalResult,
   ConfigSnapshot, ImportResult, LearnInStateData, LogData,
 } from './src/generated/index'
 
@@ -16,6 +17,7 @@ export type ClientMessage = CmdPayload | RawPayload | UpsertDevicePayload | Remo
   | SetHubConfigPayload | ExportConfigPayload | ImportConfigPayload | LearnInStartPayload
   | LearnInConfirmUpPayload | LearnInConfirmDownPayload | LearnInCancelPayload
   | PairGatewayStartPayload | PairGatewayActionPayload
+  | ForgetLinkPayload | RemoveChannelPayload
 
 export interface Events {
   config: ConfigData
@@ -28,6 +30,7 @@ export interface Events {
   state_changed: StateChangedData
   error: ErrorData
   hub_config: HubConfigEventData
+  channel_removal_result: ChannelRemovalResult
   config_snapshot: ConfigSnapshot
   import_result: ImportResult
   learn_in_state: LearnInStateData

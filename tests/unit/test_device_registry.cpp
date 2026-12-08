@@ -96,6 +96,7 @@ constexpr float DATA = 0.0f;
 #include "elero/light_sm.cpp"
 #include "elero/state_snapshot.cpp"
 #include "elero/device_registry.cpp"
+#include "elero/channel_removal.cpp"
 #include "elero_mqtt/mqtt_adapter.h"
 #define ELERO_COVER_ACTION_BUTTON_COUNT 4  // Supplied by elero_nvs codegen on ESP32.
 #include "elero_nvs/nvs_adapter.h"
@@ -108,8 +109,10 @@ namespace elero {
 struct RecordingRadio {
     std::vector<EleroCommand> commands;
     std::queue<TxResult> pending;
+    bool accepts_requests{true};
 
     bool request_tx(TxClient *client, const EleroCommand &cmd) {
+        if (!accepts_requests) return false;
         commands.push_back(cmd);
         pending.push({client, true, client->begin_tx_attempt()});
         return true;
@@ -125,6 +128,9 @@ struct RecordingRadio {
 };
 
 static RecordingRadio radio;
+static constexpr uint32_t TEST_GATEWAY_ADDRESS = 0x112233;
+
+uint32_t Elero::gateway_address() const { return TEST_GATEWAY_ADDRESS; }
 
 bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
     return radio.request_tx(client, cmd);
@@ -1535,6 +1541,123 @@ static NvsDeviceConfig make_cover_config_ch(uint32_t addr, uint8_t channel,
     cfg.close_duration_ms = 10000;
     strncpy(cfg.name, name, NVS_NAME_MAX - 1);
     return cfg;
+}
+
+TEST_F(DeviceRegistryTest, ChannelRemovalChecksTheReceiverSetAndSendsOneFrame) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    const auto gateway = 0x112233u;
+    const auto link = ControlLink::from(gateway, 7);
+    const auto alternate = ControlLink::from(0x444555, 3);
+    const auto first_address = 0xA00001u;
+    const auto second_address = 0xA00002u;
+    auto *first = registry_.upsert(make_cover_config_ch(first_address, 7, gateway));
+    auto config = make_cover_config_ch(second_address, 3, alternate.transmitter());
+    config.set_enabled(false);
+    auto *second = registry_.upsert(config);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_TRUE(registry_.add_control_link(*second, link));
+
+    ChannelRemoval job;
+    std::vector<std::pair<ControlLink, bool>> results;
+    job.set_callback([&](ControlLink target, bool sent) { results.emplace_back(target, sent); });
+    const std::array expected{second_address, first_address};
+    EXPECT_NE(job.start(hub_, registry_, gateway, alternate, expected), nullptr);
+    EXPECT_NE(job.start(hub_, registry_, gateway, ControlLink::from(gateway, 8), expected), nullptr);
+
+    ASSERT_TRUE(registry_.forget_control_link(*first, link));
+    EXPECT_TRUE(radio.commands.empty());
+    EXPECT_NE(job.start(hub_, registry_, gateway, link, expected), nullptr);
+    EXPECT_TRUE(radio.commands.empty());
+    ASSERT_TRUE(registry_.add_control_link(*first, link));
+
+    ASSERT_EQ(job.start(hub_, registry_, gateway, link, expected), nullptr);
+    EXPECT_NE(job.start(hub_, registry_, gateway, link, expected), nullptr);
+    EXPECT_TRUE(results.empty());
+    ASSERT_EQ(radio.commands.size(), 1u);
+    uint8_t bytes[pkt::FIFO_LENGTH]{};
+    ASSERT_EQ(pkt::build_command_packet(radio.commands.front(), bytes), 28u);
+    EXPECT_EQ(bytes[pkt::pkt_offset::TYPE], 0x45);
+    EXPECT_EQ(bytes[pkt::pkt_offset::TYPE2], 0x10);
+    EXPECT_EQ(bytes[pkt::pkt_offset::HOP], 0x00);
+    EXPECT_EQ(bytes[pkt::pkt_offset::CHANNEL], 7);
+    EXPECT_EQ(pkt::extract_addr(bytes + pkt::pkt_offset::SRC_ADDR), gateway);
+    EXPECT_EQ(pkt::extract_addr(bytes + pkt::pkt_offset::BWD_ADDR), gateway);
+    EXPECT_EQ(pkt::extract_addr(bytes + pkt::pkt_offset::FWD_ADDR), gateway);
+    EXPECT_EQ(bytes[pkt::pkt_offset::NUM_DESTS], 1);
+    EXPECT_EQ(bytes[pkt::pkt_offset::FIRST_DEST], 7);
+    EXPECT_EQ(bytes[18], 0x00);
+    EXPECT_EQ(bytes[19], 0x01);
+    protocol::msg_decode(bytes + 20);
+    EXPECT_EQ(bytes[22], 0x92);
+    EXPECT_EQ(bytes[23], 0x08);
+
+    radio.complete_pending();
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0], std::make_pair(link, true));
+    EXPECT_TRUE(first->control_routes.contains(link));
+    EXPECT_TRUE(second->control_routes.contains(link));
+    EXPECT_EQ(second->default_control_link(), alternate);
+
+    ASSERT_EQ(job.start(hub_, registry_, gateway, link, expected), nullptr);
+    radio.pending.front().success = false;
+    radio.complete_pending();
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[1], std::make_pair(link, false));
+}
+
+TEST_F(DeviceRegistryTest, ChannelRemovalWaitsForTimedStopOfEveryCoverOnItsRoute) {
+    registry_.set_nvs_enabled(true);
+    registry_.restore_all();
+    hub_.set_registry(&registry_);
+    mock_time_.advance(1000);
+    const auto link = ControlLink::from(TEST_GATEWAY_ADDRESS, 7);
+    const std::array expected{0xA00001u, 0xA00002u, 0xA00003u};
+    auto *idle = registry_.upsert(make_cover_config_ch(expected[0], 7, TEST_GATEWAY_ADDRESS));
+    auto *moving = registry_.upsert(make_cover_config_ch(expected[1], 7, TEST_GATEWAY_ADDRESS));
+    auto *alternate = registry_.upsert(make_cover_config_ch(expected[2], 8, TEST_GATEWAY_ADDRESS));
+    ASSERT_NE(idle, nullptr);
+    ASSERT_NE(moving, nullptr);
+    ASSERT_NE(alternate, nullptr);
+    ASSERT_TRUE(registry_.add_control_link(*alternate, link));
+    registry_.on_rf_packet(make_status_pkt(moving->config.dst_address, pkt::state::BOTTOM),
+                           mock_time_.millis());
+    ASSERT_TRUE(registry_.set_cover_position(*moving, 0.6f));
+
+    EXPECT_STREQ(hub_.remove_gateway_channel(link, expected),
+                 "Wait for the gateway to send STOP before removing this channel.");
+    EXPECT_TRUE(radio.commands.empty());
+    tick_registry();
+
+    // At the target, the STOP becomes a queued command. Keep it out of the
+    // radio queue to check that removal still cannot get ahead of it.
+    radio.accepts_requests = false;
+    mock_time_.advance(6000);
+    tick_registry();
+    ASSERT_EQ(std::get<CoverDevice>(moving->logic).target_position, cover_sm::NO_TARGET);
+    EXPECT_STREQ(hub_.remove_gateway_channel(link, expected),
+                 "Wait for the gateway to send STOP before removing this channel.");
+
+    radio.accepts_requests = true;
+    for (int i = 0; i < 10 && moving->sender.has_pending_stop(); ++i) {
+        mock_time_.advance(10);
+        tick_registry();
+    }
+    ASSERT_FALSE(moving->sender.has_pending_stop());
+    EXPECT_EQ(std::ranges::count_if(radio.commands, [&](const EleroCommand &command) {
+        return command.dst_addr == expected[1] && command.src_addr == TEST_GATEWAY_ADDRESS &&
+               command.channel == 7 && command.payload[4] == pkt::command::STOP;
+    }), 3);
+    ASSERT_TRUE(registry_.set_cover_position(*alternate, 0.75f));
+    const auto *error = hub_.remove_gateway_channel(link, expected);
+    ASSERT_EQ(error, nullptr) << error;
+
+    // A movement cannot add a timed STOP to this route while removal is queued.
+    EXPECT_FALSE(registry_.set_cover_position(*idle, 0.25f));
+    EXPECT_TRUE(registry_.set_cover_position(*alternate, 0.25f));
+    radio.complete_pending();
+    EXPECT_TRUE(registry_.set_cover_position(*idle, 0.25f));
 }
 
 TEST_F(DeviceRegistryTest, CommandGroup_TwoCovers_EnqueuesAndNotifies) {

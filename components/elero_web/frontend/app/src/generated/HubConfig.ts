@@ -32,6 +32,10 @@ interface HubConfig {
    */
   'name': string;
   /**
+   * Gateway transmitter address, when available.
+   */
+  'gateway_address'?: string;
+  /**
    * Deterministic default 3-byte virtual remote/source address derived from the hub's
    * hardware MAC address. Used as the default learn-in remote identity unless the user
    * overrides it or restores a backup onto different hardware.

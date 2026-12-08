@@ -1,5 +1,5 @@
 import {DeviceType} from './DeviceType';
-import {AnonymousSchema_57} from './AnonymousSchema_57';
+import {AnonymousSchema_58} from './AnonymousSchema_58';
 interface GroupStateData {
   'id': string;
   'available': boolean;
@@ -9,7 +9,7 @@ interface GroupStateData {
   'device_type': DeviceType;
   'supports_position': boolean;
   'position': number;
-  'operation': AnonymousSchema_57;
+  'operation': AnonymousSchema_58;
   'is_on': boolean;
 }
 export type { GroupStateData };

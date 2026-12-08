@@ -12,6 +12,7 @@
 #include "elero_strings.h"
 #include "device_type.h"
 #include "learn_in_manager.h"
+#include "channel_removal.h"
 #include <string>
 #include <atomic>
 
@@ -115,9 +116,17 @@ class Elero : public Component, private RfTransportPort {
                                       std::span<const uint8_t> destinations = {},
                                       std::span<const uint8_t> trailing = {});
 
+  [[nodiscard]] const char *remove_gateway_channel(ControlLink link, std::span<const uint32_t> expected_receivers);
+  [[nodiscard]] bool is_channel_removal_pending(ControlLink link) const {
+    return channel_removal_.is_pending(link);
+  }
+  void set_channel_removal_callback(ChannelRemoval::Callback callback) {
+    channel_removal_.set_callback(std::move(callback));
+  }
+
   // Learn-in / provisioning primitives.
   [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request) {
-    return learn_in_.start(request);
+    return !channel_removal_.is_pending() && learn_in_.start(request);
   }
   [[nodiscard]] bool confirm_learn_in_up() { return learn_in_.confirm_up(); }
   [[nodiscard]] bool confirm_learn_in_down() { return learn_in_.confirm_down(); }
@@ -197,6 +206,7 @@ class Elero : public Component, private RfTransportPort {
   // Unified device registry
   DeviceRegistry *registry_{nullptr};
   LearnInManager learn_in_;
+  ChannelRemoval channel_removal_;
 
   const char *version_{"unknown"};
 

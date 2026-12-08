@@ -202,6 +202,11 @@ class CommandSender : public TxClient {
   bool is_busy() const { return this->state_ != State::IDLE || !this->command_queue_.empty(); }
   bool has_pending_commands() const { return !this->command_queue_.empty(); }
   bool has_pending_stop() const { return !this->command_queue_.empty() && this->command_queue_.front().priority; }
+  bool has_pending_stop_on(uint32_t src, uint8_t channel) const {
+    return std::ranges::any_of(this->command_queue_, [src, channel](const QueueEntry &entry) {
+      return entry.priority && entry.command.src_addr == src && entry.command.channel == channel;
+    });
+  }
   size_t queue_size() const { return this->command_queue_.size(); }
   EleroCommand &command() { return this->command_; }
   const EleroCommand &command() const { return this->command_; }

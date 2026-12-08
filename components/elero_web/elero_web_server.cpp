@@ -147,6 +147,14 @@ void EleroWebServer::setup() {
     return;
   }
 
+  this->parent_->set_channel_removal_callback([this](ControlLink link, bool sent) {
+    this->ws_broadcast("channel_removal_result", build_web_json([&](JsonObject root) {
+      root["src_address"] = hex_str(link.transmitter());
+      root["channel"] = link.channel();
+      root["sent"] = sent;
+    }));
+  });
+
   ESP_LOGI(TAG, "Web UI at http://<ip>:%d/elero", this->port_);
 }
 
@@ -455,6 +463,8 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
 
     if (type == "upsert_device") { this->handle_upsert_device_(c, root); return true; }
     if (type == "remove_device") { this->handle_remove_device_(c, root); return true; }
+    if (type == "forget_link") { this->handle_forget_link_(c, root); return true; }
+    if (type == "remove_channel") { this->handle_remove_channel_(c, root); return true; }
     if (type == "upsert_group") { this->handle_upsert_group_(c, root); return true; }
     if (type == "remove_group") { this->handle_remove_group_(c, root); return true; }
     if (type == "group_cmd") { this->handle_group_command_(c, root); return true; }
@@ -553,6 +563,8 @@ std::string EleroWebServer::build_config_json() {
     // Assign std::string by value — ArduinoJson copies, so we don't depend on
     // the registry's std::string outliving the document.
     hub["name"] = registry ? registry->hub_display_name() : App.get_name();
+    const auto gateway = this->parent_->gateway_address();
+    if (gateway != 0) hub["gateway_address"] = hex_str(gateway);
     hub["default_src_address"] = hex_str(default_virtual_remote_address(*this->parent_));
 
     // radio — RF hardware configuration and capabilities
@@ -918,6 +930,41 @@ void EleroWebServer::handle_upsert_device_(struct mg_connection *c, JsonObject r
 
   if (registry->upsert(config) == nullptr) {
     this->ws_send(c, "error", "{\"msg\":\"Failed to upsert device\"}");
+  }
+}
+
+void EleroWebServer::handle_forget_link_(struct mg_connection *c, JsonObject root) {
+  auto *registry = this->parent_->get_registry();
+  const auto receiver = parse_control_address(root["receiver_address"]);
+  const auto link = parse_control_link(root);
+  auto *cover = registry != nullptr && registry->is_nvs_enabled()
+      ? registry->find(receiver, DeviceType::COVER) : nullptr;
+  if (cover == nullptr || !link.valid() || !registry->forget_control_link(*cover, link)) {
+    this->ws_send(c, "error", "{\"msg\":\"Cannot forget the saved link.\"}");
+  }
+}
+
+void EleroWebServer::handle_remove_channel_(struct mg_connection *c, JsonObject root) {
+  const auto link = parse_control_link(root);
+  const auto addresses = root["expected_receivers"].as<JsonArrayConst>();
+  if (!root["confirmed"].is<bool>() || !root["confirmed"].as<bool>() || !link.valid() ||
+      addresses.size() == 0 || addresses.size() > DeviceRegistry::MAX_DEVICES) {
+    this->ws_send(c, "error", "{\"msg\":\"Review and confirm the channel and its receivers.\"}");
+    return;
+  }
+  std::array<uint32_t, DeviceRegistry::MAX_DEVICES> expected{};
+  size_t count = 0;
+  for (const auto field : addresses) {
+    const auto receiver = parse_control_address(field);
+    if (receiver == 0) {
+      this->ws_send(c, "error", "{\"msg\":\"Invalid receiver address.\"}");
+      return;
+    }
+    expected[count++] = receiver;
+  }
+  const char *error = this->parent_->remove_gateway_channel(link, {expected.data(), count});
+  if (error != nullptr) {
+    this->ws_send(c, "error", build_web_json([&](JsonObject out) { out["msg"] = error; }));
   }
 }
 

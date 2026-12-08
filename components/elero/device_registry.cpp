@@ -223,12 +223,16 @@ void DeviceRegistry::setup_adapters() {
 // CRUD
 // ═════════════════════════════════════════════════════════════════════════════
 
-static bool reject_edit_during_cover_stop(const Device &dev) {
+static bool cover_needs_stop(const Device &dev, std::optional<ControlLink> link = std::nullopt) {
     const auto *cover = std::get_if<CoverDevice>(&dev.logic);
-    if (cover == nullptr || (cover->target_position == cover_sm::NO_TARGET && !dev.sender.has_pending_stop())) {
-        return false;
-    }
+    if (cover == nullptr) return false;
 
+    if (cover->target_position != cover_sm::NO_TARGET && (!link || link == dev.default_control_link())) return true;
+    return link ? dev.sender.has_pending_stop_on(link->transmitter(), link->channel()) : dev.sender.has_pending_stop();
+}
+
+static bool reject_edit_during_cover_stop(const Device &dev) {
+    if (!cover_needs_stop(dev)) return false;
     ESP_LOGW(TAG, "0x%06" PRIx32 ": Wait until the cover stops before changing its route or movement settings",
              dev.config.dst_address);
     return true;
@@ -320,6 +324,25 @@ bool DeviceRegistry::forget_control_link(Device &cover, ControlLink link) {
     auto routes = cover.control_routes;
     if (!routes.forget(link)) return false;
     return save_control_routes_(cover, std::move(routes));
+}
+
+std::vector<uint32_t> DeviceRegistry::receivers_using_link(ControlLink link) const {
+    std::vector<uint32_t> receivers;
+    if (!link.valid()) return receivers;
+    for_each_active([&](const Device &dev) {
+        if (dev.config.updated_at == 0) return;
+        const bool matches = dev.is_cover() ? dev.control_routes.contains(link) : dev.default_control_link() == link;
+        if (matches) receivers.push_back(dev.config.dst_address);
+    });
+    std::sort(receivers.begin(), receivers.end());
+    receivers.erase(std::unique(receivers.begin(), receivers.end()), receivers.end());
+    return receivers;
+}
+
+bool DeviceRegistry::link_needed_for_cover_stop(ControlLink link) const {
+    return std::ranges::any_of(slots_, [link](const Device &dev) {
+        return dev.active && cover_needs_stop(dev, link);
+    });
 }
 
 bool DeviceRegistry::save_control_routes_(Device &cover, ControlRoutes routes) {
@@ -560,7 +583,8 @@ bool DeviceRegistry::set_cover_position(Device &dev, float target) {
     if (!dev.active || !dev.is_cover() || !dev.config.is_enabled() ||
         !std::isfinite(target) || target < cover_sm::POSITION_CLOSED || target > cover_sm::POSITION_OPEN)
         return false;
-    if (!dev.default_control_link()) {
+    const auto link = dev.default_control_link();
+    if (!link) {
         ESP_LOGW(TAG, "0x%06" PRIx32 ": %s", dev.config.dst_address, SELECT_ROUTE_MESSAGE);
         return false;
     }
@@ -572,6 +596,11 @@ bool DeviceRegistry::set_cover_position(Device &dev, float target) {
         return queue_cover_movement_(dev, packet::command::UP, cover_sm::NO_TARGET, now);
     if (target == cover_sm::POSITION_CLOSED)
         return queue_cover_movement_(dev, packet::command::DOWN, cover_sm::NO_TARGET, now);
+
+    if (hub_ && hub_->is_channel_removal_pending(*link)) {
+        ESP_LOGW(TAG, "0x%06" PRIx32 ": Wait until the radio channel removal finishes", dev.config.dst_address);
+        return false;
+    }
 
     const auto &cover = std::get<CoverDevice>(dev.logic);
     const auto cmd = target > cover_sm::position(cover.state, now, ctx) ? packet::command::UP : packet::command::DOWN;

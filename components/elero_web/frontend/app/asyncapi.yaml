@@ -85,6 +85,12 @@ channels:
         $ref: "#/components/messages/upsertGroupMessage"
       removeGroupMessage:
         $ref: "#/components/messages/removeGroupMessage"
+      forgetLinkMessage:
+        $ref: "#/components/messages/forgetLinkMessage"
+      removeChannelMessage:
+        $ref: "#/components/messages/removeChannelMessage"
+      channelRemovalResultEvent:
+        $ref: "#/components/messages/channelRemovalResultEvent"
       groupCmdMessage:
         $ref: "#/components/messages/groupCmdMessage"
       restartMessage:
@@ -117,6 +123,30 @@ channels:
         $ref: "#/components/messages/learnInCancelMessage"
 
 operations:
+  sendForgetLink:
+    action: send
+    channel:
+      $ref: "#/channels/eleroWs"
+    summary: Forget a saved cover link on the gateway
+    messages:
+      - $ref: "#/channels/eleroWs/messages/forgetLinkMessage"
+
+  sendRemoveChannel:
+    action: send
+    channel:
+      $ref: "#/channels/eleroWs"
+    summary: Send a removal command for a saved gateway channel
+    messages:
+      - $ref: "#/channels/eleroWs/messages/removeChannelMessage"
+
+  receiveChannelRemovalResult:
+    action: receive
+    channel:
+      $ref: "#/channels/eleroWs"
+    summary: Receive the radio transmission result
+    messages:
+      - $ref: "#/channels/eleroWs/messages/channelRemovalResultEvent"
+
   receiveLog:
     action: receive
     channel:
@@ -547,6 +577,21 @@ components:
       payload:
         $ref: "#/components/schemas/RemoveGroupPayload"
 
+    forgetLinkMessage:
+      name: forget_link
+      payload:
+        $ref: "#/components/schemas/ForgetLinkPayload"
+
+    removeChannelMessage:
+      name: remove_channel
+      payload:
+        $ref: "#/components/schemas/RemoveChannelPayload"
+
+    channelRemovalResultEvent:
+      name: channel_removal_result
+      payload:
+        $ref: "#/components/schemas/ChannelRemovalResultEnvelope"
+
     groupCmdMessage:
       name: group_cmd
       title: Group Command Message
@@ -890,6 +935,9 @@ components:
             Defaults to the YAML-configured value (`elero_mqtt.device_name`); can be overridden
             at runtime and persisted to NVS via `set_hub_config`.
           examples: ["Elero Gateway", "Living Room Hub"]
+        gateway_address:
+          type: string
+          description: Gateway transmitter address, when available.
         default_src_address:
           type: string
           description: |
@@ -1790,6 +1838,74 @@ components:
         id:
           type: string
           description: Group id.
+
+    ForgetLinkPayload:
+      type: object
+      additionalProperties: false
+      required: [type, receiver_address, src_address, channel]
+      properties:
+        type:
+          type: string
+          const: forget_link
+        receiver_address:
+          type: string
+        src_address:
+          type: string
+        channel:
+          type: integer
+          minimum: 0
+          maximum: 255
+
+    RemoveChannelPayload:
+      type: object
+      additionalProperties: false
+      required: [type, src_address, channel, expected_receivers, confirmed]
+      properties:
+        type:
+          type: string
+          const: remove_channel
+        src_address:
+          type: string
+        channel:
+          type: integer
+          minimum: 0
+          maximum: 255
+        expected_receivers:
+          type: array
+          minItems: 1
+          maxItems: 48
+          uniqueItems: true
+          items:
+            type: string
+        confirmed:
+          type: boolean
+          const: true
+
+    ChannelRemovalResultEnvelope:
+      type: object
+      additionalProperties: false
+      required: [event, data]
+      properties:
+        event:
+          type: string
+          const: channel_removal_result
+        data:
+          $ref: "#/components/schemas/ChannelRemovalResult"
+
+    ChannelRemovalResult:
+      type: object
+      additionalProperties: false
+      required: [src_address, channel, sent]
+      properties:
+        src_address:
+          type: string
+        channel:
+          type: integer
+          minimum: 0
+          maximum: 255
+        sent:
+          type: boolean
+          description: The radio reports that it sent the frame. Receivers send no acknowledgment.
 
     GroupCmdPayload:
       type: object

@@ -86,6 +86,8 @@ class EleroWebServer : public Component, public OutputAdapter {
 
   // Device CRUD handlers (MQTT mode)
   void handle_upsert_device_(struct mg_connection *c, JsonObject root);
+  void handle_forget_link_(struct mg_connection *c, JsonObject root);
+  void handle_remove_channel_(struct mg_connection *c, JsonObject root);
   void handle_remove_device_(struct mg_connection *c, JsonObject root);
   void handle_upsert_group_(struct mg_connection *c, JsonObject root);
   void handle_remove_group_(struct mg_connection *c, JsonObject root);

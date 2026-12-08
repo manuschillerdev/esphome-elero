@@ -32,6 +32,7 @@ let pairingSession = 0
 let learnStep: ReturnType<typeof setTimeout> | undefined
 let learnTimeout: ReturnType<typeof setTimeout> | undefined
 let restarting = false
+let removalPending = false
 
 for (const [index, entry] of [
   ['0x313238', 'Terrasse', 2, false], ['0x333238', 'Lichthof OG', 7, true],
@@ -148,7 +149,7 @@ function groupState(group: GroupConfig): GroupStateData {
 }
 function config(): ConfigData {
   const data: ConfigData = { hub: { device: 'lilygo-t-embed', version: '0.0.0-mock', mode: 'mqtt', crud: true,
-    name: nameOverride || DEFAULT_NAME, default_src_address: GATEWAY_ADDRESS },
+    name: nameOverride || DEFAULT_NAME, default_src_address: GATEWAY_ADDRESS, gateway_address: GATEWAY_ADDRESS },
     radio: { chipset: 'cc1101', rx_sensitivity: -104, freq: { freq0: '0x7a', freq1: '0x71', freq2: '0x21' } },
     blinds: [], lights: [], remotes: [], groups: [...groups.values()].map(g => ({ ...g, state: groupState(g) })) }
   for (const device of devices.values()) {
@@ -427,6 +428,38 @@ function handle(ws: WebSocket, m: ClientMessage) {
       break
     }
     case 'upsert_device': { const { type: _, ...d } = m; upsert(d); break }
+    case 'forget_link': {
+      const target = find(m.receiver_address, 'cover')
+      const links = [...(target.config.links ?? [])]
+      const index = links.findIndex(link => link.src_address === address(m.src_address) && link.channel === m.channel)
+      if (index < 0) throw new Error('Cannot forget the saved link.')
+      if (target.config.default_link === index) target.config.default_link = null
+      else if (target.config.default_link != null && target.config.default_link > index) target.config.default_link--
+      links.splice(index, 1)
+      target.config.links = links
+      broadcast('device_upserted', configEvent(target)); publish()
+      break
+    }
+    case 'remove_channel': {
+      if (learn.active) throw new Error('Finish the pairing session first.')
+      if (removalPending) throw new Error('A channel removal is in progress.')
+      if (address(m.src_address) !== GATEWAY_ADDRESS) throw new Error('Select a channel of this gateway.')
+      const known = [...devices.values()].filter(device => {
+        const c = device.config
+        const links = c.device_type === 'cover' ? c.links : c.device_type === 'light' ? [selectedLink(c)] : []
+        return links?.some(link => link?.src_address === GATEWAY_ADDRESS && link.channel === m.channel)
+      }).map(device => device.config.dst_address).sort()
+      if (!known.length) throw new Error('The gateway has no saved receiver on this channel.')
+      if (known.join() !== m.expected_receivers.map(address).sort().join()) {
+        throw new Error('The receiver list changed. Review the channel again.')
+      }
+      removalPending = true
+      setTimeout(() => {
+        removalPending = false
+        broadcast('channel_removal_result', { src_address: GATEWAY_ADDRESS, channel: m.channel, sent: true })
+      }, STEP_MS)
+      break
+    }
     case 'remove_device': {
       const d = find(m.dst_address, m.device_type)
       devices.delete(d.config.dst_address)
@@ -469,6 +502,7 @@ function handle(ws: WebSocket, m: ClientMessage) {
     case 'export_config': send(ws, 'config_snapshot', backup()); break
     case 'import_config': send(ws, 'import_result', restore(m.snapshot)); break
     case 'learn_in_start':
+      if (removalPending) throw new Error('Wait for the channel removal to finish.')
       if (learn.active) throw new Error('Learn-in already active')
       if (m.session_timeout_ms !== undefined && (m.session_timeout_ms <= 0 || m.session_timeout_ms > 0x7fffffff)) throw new Error('Invalid session timeout')
       learn = { state: 'idle', active: false, busy: false, src_address: address(m.src_address), channel: m.channel }
@@ -486,6 +520,7 @@ function handle(ws: WebSocket, m: ClientMessage) {
       else send(ws, 'learn_in_state', learn)
       break
     case 'pair_gateway_start': {
+      if (removalPending) throw new Error('Wait for the channel removal to finish.')
       if (learn.active) throw new Error('Pairing is already active.')
       const blind = find(address(m.receiver_address))
       if (blind.config.device_type !== 'cover' || m.handheld_address === GATEWAY_ADDRESS ||

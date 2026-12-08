@@ -39,6 +39,7 @@ uint32_t Elero::gateway_address() const {
 
 const char *Elero::start_gateway_pairing(uint32_t receiver, uint32_t handheld,
                                          uint8_t handheld_channel, uint8_t gateway_channel) {
+  if (channel_removal_.is_pending()) return "Wait for the channel removal to finish.";
   const uint32_t gateway = gateway_address();
   if (gateway == 0) return "The gateway address is not available.";
   if (gateway == handheld) return "Select the link for the physical handheld.";

@@ -139,6 +139,23 @@ before you change its default route or movement settings, or remove it. The
 gateway keeps the route available for the automatic STOP. You can add another
 link without changing the default route during the move.
 
+### Forget a link or remove a gateway channel
+
+In the web UI, open **Hub → Saved links**. Select a cover and a link, then select
+**Forget link**. This changes the gateway's saved configuration for that cover.
+If you forget its default link, select another default before you send a command
+to the cover.
+
+To send a removal command over the radio, select one of the gateway's saved
+channels. Check the transmitter address, channel, and list of receivers. Other
+receivers in range can share this channel. Select **Remove channel** and confirm.
+If a cover on that channel has an automatic STOP pending, wait for the gateway
+to send STOP, then try again.
+
+The gateway reports the result from its radio. Receivers send no acknowledgment.
+This operation keeps the saved links. Verify which receivers still respond
+before you forget their saved links.
+
 ### Per-device fields managed in the UI
 
 These are stored in `NvsDeviceConfig` (see `components/elero/nvs_config.h`)

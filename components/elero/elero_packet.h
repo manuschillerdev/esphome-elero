@@ -232,6 +232,12 @@ constexpr uint32_t PHASE_TWO_DELAY_MS = 2100;
 constexpr uint32_t PHASE_THREE_DELAY_MS = 500;
 }  // namespace program
 
+namespace removal {
+constexpr uint8_t PREFIX_2 = 0x01;
+constexpr uint8_t COMMAND = 0x92;
+constexpr uint8_t COMMAND_2 = 0x08;
+}  // namespace removal
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // ENCRYPTION CONSTANTS
 // ═══════════════════════════════════════════════════════════════════════════════

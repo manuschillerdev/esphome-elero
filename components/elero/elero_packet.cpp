@@ -73,6 +73,7 @@ size_t build_command_packet(const EleroCommand &cmd, uint8_t *out) {
     encoded[payload_offset::CRYPTO_HIGH] = code >> 8;
     encoded[payload_offset::CRYPTO_LOW] = code & 0xff;
     encoded[payload_offset::COMMAND] = cmd.payload[4];
+    encoded[payload_offset::COMMAND2] = cmd.payload[5];
     if (padded || cmd.program_layout == ProgramLayout::TRAINING_MARKER) {
       encoded[5] = program::TRAINING_MARKER;
     }

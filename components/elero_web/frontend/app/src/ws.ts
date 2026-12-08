@@ -1,4 +1,5 @@
 import type { CmdPayload, RawPayload, UpsertDevicePayload, RemoveDevicePayload, RestartPayload, SetHubConfigPayload, DeviceAction, StateChangedData, HubConfigEventData, ExportConfigPayload, ImportConfigPayload, ConfigSnapshot, ImportResult, LearnInStartPayload, LearnInConfirmUpPayload, LearnInConfirmDownPayload, LearnInCancelPayload, LearnInStateData, PairGatewayStartPayload, PairGatewayActionPayload, UpsertGroupPayload, RemoveGroupPayload, GroupCmdPayload, GroupConfig, GroupRemovedData, ErrorData } from '@/generated'
+import type { ForgetLinkPayload, RemoveChannelPayload, ChannelRemovalResult } from '@/generated'
 import {
   setConnected, setDevices, addRfPacket,
   onDeviceUpserted, onDeviceRemoved, onStateChanged, onHubConfig,
@@ -67,6 +68,11 @@ export function initWs() {
       onImportResult(data as ImportResult)
     } else if (event === 'learn_in_state') {
       onLearnInState(data as LearnInStateData)
+    } else if (event === 'channel_removal_result') {
+      const result = data as ChannelRemovalResult
+      const link = `${result.src_address}, channel ${result.channel}`
+      if (result.sent) showToast('success', `Removal command sent on ${link}. Receivers send no acknowledgment.`)
+      else showToast('error', `The radio reported a transmission failure on ${link}.`)
     } else if (event === 'error') {
       showToast('error', (data as ErrorData).msg)
     }
@@ -75,7 +81,7 @@ export function initWs() {
 
 // ─── Send helpers ───────────────────────────────────────────────────────────
 
-function send(payload: CmdPayload | RawPayload | UpsertDevicePayload | RemoveDevicePayload | RestartPayload | SetHubConfigPayload | ExportConfigPayload | ImportConfigPayload | LearnInStartPayload | LearnInConfirmUpPayload | LearnInConfirmDownPayload | LearnInCancelPayload | PairGatewayStartPayload | PairGatewayActionPayload | UpsertGroupPayload | RemoveGroupPayload | GroupCmdPayload) {
+function send(payload: CmdPayload | RawPayload | UpsertDevicePayload | RemoveDevicePayload | RestartPayload | SetHubConfigPayload | ExportConfigPayload | ImportConfigPayload | LearnInStartPayload | LearnInConfirmUpPayload | LearnInConfirmDownPayload | LearnInCancelPayload | PairGatewayStartPayload | PairGatewayActionPayload | UpsertGroupPayload | RemoveGroupPayload | GroupCmdPayload | ForgetLinkPayload | RemoveChannelPayload) {
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload))
   }
@@ -118,6 +124,14 @@ export function sendUpsertDevice(device: Device) {
 
 export function sendRemoveDevice(address: string, device_type: RemoveDevicePayload['device_type']) {
   send({ type: 'remove_device', dst_address: address, device_type })
+}
+
+export function sendForgetLink(link: Omit<ForgetLinkPayload, 'type'>) {
+  send({ type: 'forget_link', ...link })
+}
+
+export function sendRemoveChannel(channel: Omit<RemoveChannelPayload, 'type' | 'confirmed'>) {
+  send({ type: 'remove_channel', ...channel, confirmed: true })
 }
 
 export function sendUpsertGroup(group: Omit<UpsertGroupPayload, 'type'>) {
