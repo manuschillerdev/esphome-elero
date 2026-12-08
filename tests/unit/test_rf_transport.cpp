@@ -8,6 +8,7 @@
 #define ESP_LOGE(tag, format, ...) ((void)0)
 #define ESP_LOGW(tag, format, ...) ((void)0)
 #include "elero/command_sender.h"
+#include "elero/learn_in_manager.h"
 
 using namespace esphome::elero;
 namespace {
@@ -67,11 +68,7 @@ class Port : public RfTransportPort {
   }
   bool request_tx(TxClient *client, const EleroCommand &cmd) {
     if (requests.size() == 8) return false;
-    RfTaskRequest request;
-    request.cmd = cmd;
-    request.client = client;
-    request.attempt = client->begin_tx_attempt();
-    requests.push_back(request);
+    requests.push_back(RfTaskRequest::transmit(client, cmd));
     return true;
   }
   void enqueue(uint32_t attempt, TxClient *client = nullptr) {
@@ -198,6 +195,63 @@ TEST_F(RfTransportTest, CancelledCompletionCannotCompleteNewAttempt) {
   result = port.completions.front();
   result.client->complete_tx_attempt(result.attempt, result.success);
   EXPECT_EQ(client.calls, 1u);
+}
+
+TEST_F(RfTransportTest, CancelledGatewayPairingDoesNotStartQueuedRadioWork) {
+  LearnInManager pairing;
+  ASSERT_TRUE(pairing.start_gateway_pairing(0xA00001, 0x112233, 7));
+  pairing.loop(&port);
+  ASSERT_EQ(port.requests.size(), 1u);
+  ASSERT_TRUE(pairing.cancel_gateway_pairing(pairing.pairing_session()));
+  port.enqueue(17);
+
+  transport.step(port);
+  EXPECT_TRUE(radio.sent.empty());
+  EXPECT_TRUE(port.completions.empty());
+  transport.step(port);
+  ASSERT_EQ(radio.sent.size(), 1u);
+  EXPECT_EQ(radio.sent[0][packet::pkt_offset::COUNTER], 17);
+  EXPECT_EQ(pairing.state(), LearnInState::CANCELLED);
+}
+
+TEST_F(RfTransportTest, ExpiredGatewayPairingDoesNotStartWhileMainLoopWaits) {
+  LearnInManager pairing;
+  time.advance(UINT32_MAX - time.millis() - 10);
+  ASSERT_TRUE(pairing.start_gateway_pairing(0xA00001, 0x112233, 7));
+  pairing.loop(&port);
+  ASSERT_EQ(port.requests.size(), 1u);
+
+  time.advance(300000);
+  // The main loop has yet to observe the timeout. The radio checks its own clock.
+  transport.step(port);
+  EXPECT_TRUE(radio.sent.empty());
+  EXPECT_EQ(pairing.state(), LearnInState::PAIR_P1);
+  pairing.loop(&port);
+  EXPECT_EQ(pairing.state(), LearnInState::TIMED_OUT);
+  EXPECT_TRUE(port.completions.empty());
+}
+
+TEST_F(RfTransportTest, CancelAfterRadioAdmissionLeavesInFlightFrameAndDiscardsItsCompletion) {
+  LearnInManager pairing;
+  radio.result = TxPollResult::PENDING;
+  ASSERT_TRUE(pairing.start_gateway_pairing(0xA00001, 0x112233, 7));
+  pairing.loop(&port);
+  transport.step(port);
+  ASSERT_EQ(radio.sent.size(), 1u);
+  EXPECT_TRUE(port.completions.empty());
+
+  ASSERT_TRUE(pairing.cancel_gateway_pairing(pairing.pairing_session()));
+  radio.result = TxPollResult::SUCCESS;
+  transport.step(port);
+  transport.step(port);
+  ASSERT_EQ(port.completions.size(), 1u);
+  const auto result = port.completions.front();
+  result.client->complete_tx_attempt(result.attempt, result.success);
+  EXPECT_TRUE(result.success);
+  EXPECT_EQ(pairing.state(), LearnInState::CANCELLED);
+  pairing.loop(&port);
+  EXPECT_TRUE(port.requests.empty());
+  EXPECT_EQ(radio.sent.size(), 1u);
 }
 
 TEST_F(RfTransportTest, RawSelectorListAndTailReachTheRadio) {

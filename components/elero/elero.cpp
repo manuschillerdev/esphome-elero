@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #ifdef USE_ESP32
+#include <esp_mac.h>
 #include <esp_timer.h>
 #include <esp_task_wdt.h>
 #endif
@@ -25,6 +26,72 @@ namespace elero {
 
 static const char *const TAG = "elero";
 static const char *const TAG_RF = "elero.rf";
+
+uint32_t Elero::gateway_address() const {
+#ifdef USE_ESP32
+  uint8_t mac[6]{};
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+    return packet::extract_addr(mac + 3);
+  }
+#endif
+  return 0;
+}
+
+const char *Elero::start_gateway_pairing(uint32_t receiver, uint32_t handheld,
+                                         uint8_t handheld_channel, uint8_t gateway_channel) {
+  const uint32_t gateway = gateway_address();
+  if (gateway == 0) return "The gateway address is not available.";
+  if (gateway == handheld) return "Select the link for the physical handheld.";
+  if (registry_ == nullptr || !registry_->can_save_devices()) {
+    return "Device storage is not available.";
+  }
+  const auto *cover = registry_->find(receiver, DeviceType::COVER);
+  if (cover == nullptr || !cover->control_routes.contains(ControlLink::from(handheld, handheld_channel))) {
+    return "Select a saved blind and its working handheld link.";
+  }
+  const auto candidate = ControlLink::from(gateway, gateway_channel);
+  if (cover->control_routes.contains(candidate)) return "This gateway link is already saved.";
+  if (cover->control_routes.links().size() == ControlRoutes::MAX_LINKS) return "The blind has no space for another link.";
+  if (!learn_in_.start_gateway_pairing(receiver, gateway, gateway_channel)) {
+    return "Pairing cannot start. Check the channel and current session.";
+  }
+  return nullptr;
+}
+
+const char *Elero::gateway_pairing_action(uint32_t session, GatewayPairingAction action,
+                                          bool select_as_default) {
+  using enum GatewayPairingAction;
+  auto *cover = registry_ ? registry_->find(learn_in_.receiver(), DeviceType::COVER) : nullptr;
+  const char *invalid_action = "This action is not available in the current pairing step.";
+  switch (action) {
+    case CONFIRM_UP:
+    case CONFIRM_DOWN:
+      return learn_in_.confirm_gateway_direction(session, action == CONFIRM_UP) ? nullptr : invalid_action;
+    case TEST_UP:
+    case TEST_DOWN: {
+      if (cover == nullptr) return "The blind is no longer saved.";
+      const auto direction = action == TEST_UP ? packet::command::UP : packet::command::DOWN;
+      return learn_in_.test_gateway_movement(session, cover->config.wire_command(direction)) ? nullptr : invalid_action;
+    }
+    case STOP: {
+      if (cover == nullptr) return "Use the handheld to stop the blind.";
+      const bool stopped = learn_in_.stop_gateway_test(session, cover->config.wire_command(packet::command::STOP));
+      return stopped ? nullptr : invalid_action;
+    }
+    case SAVE: {
+      const char *error = invalid_action;
+      const bool saved = learn_in_.save_gateway_pairing(session, [&](uint32_t, uint32_t gateway, uint8_t channel) {
+        error = "Could not save the gateway link.";
+        return cover != nullptr && registry_->add_control_link(*cover, ControlLink::from(gateway, channel),
+                                                               select_as_default);
+      });
+      return saved ? nullptr : error;
+    }
+    case CANCEL:
+      return learn_in_.cancel_gateway_pairing(session) ? nullptr : invalid_action;
+  }
+  return invalid_action;
+}
 
 // String conversion functions (elero_state_to_string, elero_command_to_string,
 // elero_action_to_command) are defined in elero_strings.cpp for testability.
@@ -320,12 +387,8 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
            cmd.dst_addr, cmd.src_addr, cmd.payload[4], cmd.type, cmd.counter);
 
   // Post to RF task queue (non-blocking, no SPI)
-  RfTaskRequest req{};
-  req.type = RfTaskRequest::Type::TX;
-  req.cmd = cmd;
-  req.client = client;
-  req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
-  return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
+  const auto request = RfTaskRequest::transmit(client, cmd);
+  return xQueueSend(this->tx_queue_handle_, &request, 0) == pdPASS;
 #else
   return false;
 #endif

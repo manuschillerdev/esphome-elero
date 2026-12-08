@@ -103,6 +103,8 @@ class EleroWebServer : public Component, public OutputAdapter {
   void handle_learn_in_confirm_up_(struct mg_connection *c);
   void handle_learn_in_confirm_down_(struct mg_connection *c);
   void handle_learn_in_cancel_(struct mg_connection *c);
+  void handle_pair_gateway_start_(struct mg_connection *c, JsonObject root);
+  void handle_pair_gateway_action_(struct mg_connection *c, JsonObject root);
 
   /// Serialize one device's saved configuration into a `DeviceSnapshot` JSON object.
   void build_device_snapshot_(const Device &dev, JsonObject out);
@@ -124,6 +126,7 @@ class EleroWebServer : public Component, public OutputAdapter {
   bool last_learn_in_busy_{false};
   uint32_t last_learn_in_src_{0};
   uint8_t last_learn_in_channel_{0};
+  uint32_t last_pairing_session_{0};
 };
 
 }  // namespace elero

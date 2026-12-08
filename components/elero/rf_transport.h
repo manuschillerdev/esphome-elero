@@ -3,6 +3,7 @@
 #include "elero_packet.h"
 #include "radio_driver.h"
 #include "tx_completion.h"
+#include <type_traits>
 
 namespace esphome::elero {
 
@@ -11,12 +12,25 @@ struct RfTaskRequest {
   enum class Type : uint8_t { TX, REINIT_FREQ } type;
   TxClient *client{nullptr};
   uint32_t attempt{0};
+  std::optional<TxStartWindow> tx_window;  ///< Captured on the main loop with the attempt ID.
   union {
     EleroCommand cmd;
     struct { uint8_t f2, f1, f0; } freq;
   };
   RfTaskRequest() : type(Type::TX), cmd{} {}
+
+  static RfTaskRequest transmit(TxClient *client, const EleroCommand &command) {
+    RfTaskRequest request;
+    request.cmd = command;
+    request.client = client;
+    if (client != nullptr) {
+      request.attempt = client->begin_tx_attempt();
+      request.tx_window = client->tx_start_window();
+    }
+    return request;
+  }
 };
+static_assert(std::is_trivially_copyable_v<RfTaskRequest>);
 
 /// Nonblocking queue operations and synchronous frame delivery, owned by the hub.
 class RfTransportPort {

@@ -125,6 +125,12 @@ class Elero : public Component, private RfTransportPort {
   [[nodiscard]] LearnInState learn_in_state() const { return learn_in_.state(); }
   [[nodiscard]] bool is_learn_in_active() const { return learn_in_.is_active(); }
   [[nodiscard]] const LearnInManager &learn_in() const { return learn_in_; }
+  enum class GatewayPairingAction : uint8_t { CONFIRM_UP, CONFIRM_DOWN, TEST_UP, TEST_DOWN, STOP, SAVE, CANCEL };
+  [[nodiscard]] uint32_t gateway_address() const;
+  [[nodiscard]] const char *start_gateway_pairing(uint32_t receiver, uint32_t handheld,
+                                                  uint8_t handheld_channel, uint8_t gateway_channel);
+  [[nodiscard]] const char *gateway_pairing_action(uint32_t session, GatewayPairingAction action,
+                                                   bool select_as_default);
 
 #ifdef USE_SENSOR
   void set_stats_tx_success_sensor(sensor::Sensor *s) { stats_tx_success_ = s; }

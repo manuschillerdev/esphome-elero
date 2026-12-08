@@ -109,6 +109,29 @@ flash, then add devices through the web UI:
 4. (Optional) Hub → Backup & Restore → **Download backup**. Keep the
    JSON safe for chip-swap recovery.
 
+### Pair the gateway with a blind
+
+Use the handheld that already controls the blind. Save the blind with that
+handheld link first.
+
+1. In the web UI, open **Hub** and find **Pair gateway with a blind**.
+2. Select the blind, its working handheld link, and a gateway channel.
+3. On the handheld, select the working channel. For TempoTel 2, press UP,
+   DOWN, and P together for 3 seconds. Start pairing only if the selected
+   blind is the only one that moves.
+4. Start with the first direction the blind moves. In the web UI, confirm
+   each direction within one second after movement starts. Repeat a
+   confirmation if necessary.
+5. Use **Test UP** or **Test DOWN**. Select **Send STOP** while the blind moves.
+6. If the selected blind moved and stopped, confirm the result and save the
+   gateway link. To make this link the default, select the checkbox before
+   you save.
+
+If you cancel, restart the gateway, or let the session expire before you save,
+the gateway keeps its saved links. The radio discards pairing requests that
+still wait in its queue. A frame that the radio already took can finish. The
+blind can keep the new link.
+
 To restore from a backup (or migrate from older YAML): Hub → Backup & Restore → **Restore from backup**.
 
 During a timed move to an intermediate position, wait for the cover to stop

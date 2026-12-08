@@ -33,7 +33,9 @@ namespace esphome::elero::packet {
 // All radio backends use this layout. Only the command block is encoded.
 size_t build_command_packet(const EleroCommand &cmd, uint8_t *out) {
   const bool selector = uses_one_byte_selector_envelope(cmd.type);
-  const size_t width = selector ? 1 : ADDR_SIZE;
+  const bool padded = cmd.program_layout == ProgramLayout::PADDED_SELECTOR;
+  if (padded && (!selector || cmd.num_dests != 0)) return 0;
+  const size_t width = selector && !padded ? 1 : ADDR_SIZE;
   const uint8_t count = cmd.num_dests == 0 ? 1 : cmd.num_dests;
   const size_t dest_size = count * width;
   const size_t prefix = pkt_offset::FIRST_DEST + dest_size;
@@ -57,6 +59,7 @@ size_t build_command_packet(const EleroCommand &cmd, uint8_t *out) {
     memcpy(&out[pkt_offset::FIRST_DEST], cmd.frame_data, dest_size);
   } else if (selector) {
     out[pkt_offset::FIRST_DEST] = cmd.channel;
+    if (padded) memset(out + pkt_offset::FIRST_DEST + 1, 0, ADDR_SIZE - 1);
   } else {
     write_addr(&out[pkt_offset::FIRST_DEST], cmd.dst_addr);
   }
@@ -65,11 +68,16 @@ size_t build_command_packet(const EleroCommand &cmd, uint8_t *out) {
   out[prefix + 1] = cmd.payload[1];
   auto *encoded = &out[block];
   memset(encoded, 0, COMMAND_BLOCK_SIZE);
-  const uint16_t code = calc_crypto_code(cmd.counter);
-  encoded[payload_offset::CRYPTO_HIGH] = code >> 8;
-  encoded[payload_offset::CRYPTO_LOW] = code & 0xff;
-  encoded[payload_offset::COMMAND] = cmd.payload[4];
-  protocol::msg_encode(encoded);
+  if (cmd.program_layout != ProgramLayout::ZERO_BLOCK) {
+    const uint16_t code = calc_crypto_code(cmd.counter);
+    encoded[payload_offset::CRYPTO_HIGH] = code >> 8;
+    encoded[payload_offset::CRYPTO_LOW] = code & 0xff;
+    encoded[payload_offset::COMMAND] = cmd.payload[4];
+    if (padded || cmd.program_layout == ProgramLayout::TRAINING_MARKER) {
+      encoded[5] = program::TRAINING_MARKER;
+    }
+    protocol::msg_encode(encoded);
+  }
   memcpy(out + tail, std::end(cmd.frame_data) - cmd.trailing_length, cmd.trailing_length);
   return body_size + 1;
 }

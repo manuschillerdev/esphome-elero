@@ -52,6 +52,18 @@ enum class LearnInState : uint8_t {
   FAILED,
   CANCELLED,
   TIMED_OUT,
+  PAIR_P1,
+  PAIR_P2,
+  PAIR_P3,
+  PAIR_WAIT_DIRECTION,
+  PAIR_WAIT_UP,
+  PAIR_WAIT_DOWN,
+  PAIR_CONFIRMING,
+  PAIR_TEST,
+  PAIR_TEST_MOVING,
+  PAIR_NEED_STOP,
+  PAIR_STOPPING,
+  PAIR_CAN_SAVE,
 };
 
 const char *learn_in_state_str(LearnInState state);
@@ -63,6 +75,21 @@ class LearnInManager : public TxClient {
   [[nodiscard]] bool confirm_down();
   void cancel();
 
+  [[nodiscard]] bool start_gateway_pairing(uint32_t receiver, uint32_t gateway_address,
+                                           uint8_t channel);
+  [[nodiscard]] bool confirm_gateway_direction(uint32_t session, bool up);
+  [[nodiscard]] bool test_gateway_movement(uint32_t session, uint8_t command);
+  [[nodiscard]] bool stop_gateway_test(uint32_t session, uint8_t command);
+  [[nodiscard]] bool cancel_gateway_pairing(uint32_t session);
+
+  template<typename Save>
+  [[nodiscard]] bool save_gateway_pairing(uint32_t session, Save &&save) {
+    if (!gateway_session_active_(session) || state() != LearnInState::PAIR_CAN_SAVE ||
+        !save(receiver(), src_addr(), channel())) return false;
+    finish_(LearnInState::COMPLETE);
+    return true;
+  }
+
   template<typename Hub>
   void loop(Hub *hub) {
     if (hub == nullptr || !is_active()) {
@@ -71,11 +98,7 @@ class LearnInManager : public TxClient {
 
     // A web request can start this session during the registry loop.
     const uint32_t now = get_time_provider().millis();
-    if (now - session_start_ms_ >= session_timeout_ms_) {
-      finish_(LearnInState::TIMED_OUT);
-      ESP_LOGW("elero.learn_in", "Learn-in session timed out");
-      return;
-    }
+    if (expire_(now)) return;
 
     auto *step = std::get_if<Sending>(&state_);
     if (step == nullptr || !step->next_attempt_ms ||
@@ -90,6 +113,7 @@ class LearnInManager : public TxClient {
     }
   }
 
+  std::optional<TxStartWindow> tx_start_window() const override { return session_window_; }
   void on_tx_complete(bool success) override;
 
   [[nodiscard]] LearnInState state() const;
@@ -97,6 +121,8 @@ class LearnInManager : public TxClient {
   [[nodiscard]] bool is_busy() const { return std::holds_alternative<Sending>(state_); }
   [[nodiscard]] uint32_t src_addr() const { return command_.src_addr; }
   [[nodiscard]] uint8_t channel() const { return command_.channel; }
+  [[nodiscard]] uint32_t receiver() const { return command_.dst_addr; }
+  [[nodiscard]] uint32_t pairing_session() const { return pairing_session_; }
 
  private:
   [[nodiscard]] static bool time_reached_(uint32_t now, uint32_t deadline);
@@ -110,14 +136,17 @@ class LearnInManager : public TxClient {
   };
 
   void begin_step_(uint8_t command, LearnInState phase, LearnInState on_success);
+  void begin_pairing_phase_(LearnInState phase);
+  void begin_pairing_test_(uint8_t command, LearnInState phase, LearnInState on_success);
+  [[nodiscard]] bool expire_(uint32_t now);
+  [[nodiscard]] bool gateway_session_active_(uint32_t session);
   void finish_(LearnInState state);
 
-  EleroCommand command_{1, 0, 0, 0, packet::msg_type::PROGRAM,
-                        packet::program::TYPE2, packet::program::HOP, {0, packet::button::SINGLE_PAYLOAD_2}};
+  EleroCommand command_{};
   std::variant<LearnInState, Sending> state_{LearnInState::IDLE};
   uint8_t packets_per_step_{packet::program::PACKETS};
-  uint32_t session_start_ms_{0};
-  uint32_t session_timeout_ms_{0};
+  TxStartWindow session_window_;
+  uint32_t pairing_session_{0};
 };
 
 }  // namespace esphome::elero

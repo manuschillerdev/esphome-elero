@@ -126,6 +126,10 @@ constexpr uint8_t PROGRAM = 0x80;             ///< Programming/P for single-chan
 constexpr uint8_t PROGRAM_GROUP = 0x81;       ///< Programming/P for group selector packets (RX only)
 constexpr uint8_t PROGRAM_TARGET = 0x84;      ///< Programming/P for targeted packets (RX only)
 constexpr uint8_t INVALID = 0xFF;             ///< Invalid/unknown command marker
+
+constexpr bool is_full_travel(uint8_t command) {
+  return command == FULL_UP || command == FULL_DOWN;
+}
 }  // namespace command
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -221,6 +225,11 @@ constexpr uint8_t TYPE2 = button::TYPE2;            ///< type2 for programming/P
 constexpr uint8_t HOP = button::HOP;                ///< hop count for programming/P selector packets
 constexpr uint8_t COMMAND = command::PROGRAM;       ///< Canonical single-channel P command byte
 constexpr uint8_t PACKETS = button::PACKETS;        ///< Packets per programming/P phase
+constexpr uint8_t PHASE_TWO_TYPE = 0xf8;
+constexpr uint8_t TRAINING_TYPE = 0x78;
+constexpr uint8_t TRAINING_MARKER = 0x02;  ///< Decoded block byte 5 in P1 and P3
+constexpr uint32_t PHASE_TWO_DELAY_MS = 2100;
+constexpr uint32_t PHASE_THREE_DELAY_MS = 500;
 }  // namespace program
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -580,9 +589,9 @@ CoverStateResult map_cover_state(uint8_t elero_state);
 
 namespace esphome::elero {
 
+enum class ProgramLayout : uint8_t { STANDARD, PADDED_SELECTOR, ZERO_BLOCK, TRAINING_MARKER };
+
 /// TX command structure used by CommandSender and the hub's request_tx() API.
-/// Lives outside the packet namespace since it's used directly by CommandSender,
-/// DeviceRegistry, and the hub.
 struct EleroCommand {
   uint8_t counter;
   uint32_t dst_addr;   ///< Destination address (blind/light we control)
@@ -599,6 +608,7 @@ struct EleroCommand {
   // must fit the same frame budget, even while the command waits in the radio queue.
   uint8_t frame_data[packet::MAX_VARIABLE_BYTES]{};
   uint8_t trailing_length{0};
+  ProgramLayout program_layout{ProgramLayout::STANDARD};
 
   /// Supply a packed destination list and any opaque bytes after the command block.
   /// An empty list uses the command's channel or single destination address.

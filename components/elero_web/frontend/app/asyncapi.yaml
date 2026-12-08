@@ -109,6 +109,10 @@ channels:
         $ref: "#/components/messages/learnInConfirmUpMessage"
       learnInConfirmDownMessage:
         $ref: "#/components/messages/learnInConfirmDownMessage"
+      pairGatewayStartMessage:
+        $ref: "#/components/messages/pairGatewayStartMessage"
+      pairGatewayActionMessage:
+        $ref: "#/components/messages/pairGatewayActionMessage"
       learnInCancelMessage:
         $ref: "#/components/messages/learnInCancelMessage"
 
@@ -392,6 +396,22 @@ operations:
     messages:
       - $ref: "#/channels/eleroWs/messages/learnInConfirmDownMessage"
 
+  sendPairGatewayStart:
+    action: receive
+    channel:
+      $ref: "#/channels/eleroWs"
+    summary: Start pairing the gateway after the user puts the blind in programming standby.
+    messages:
+      - $ref: "#/channels/eleroWs/messages/pairGatewayStartMessage"
+
+  sendPairGatewayAction:
+    action: receive
+    channel:
+      $ref: "#/channels/eleroWs"
+    summary: Advance or cancel the gateway pairing session.
+    messages:
+      - $ref: "#/channels/eleroWs/messages/pairGatewayActionMessage"
+
   sendLearnInCancel:
     action: send
     channel:
@@ -622,6 +642,18 @@ components:
       contentType: application/json
       payload:
         $ref: "#/components/schemas/LearnInConfirmDownPayload"
+
+    pairGatewayStartMessage:
+      name: pairGatewayStart
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PairGatewayStartPayload"
+
+    pairGatewayActionMessage:
+      name: pairGatewayAction
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PairGatewayActionPayload"
 
     learnInCancelMessage:
       name: learn_in_cancel
@@ -1434,6 +1466,13 @@ components:
           description: RF channel for the current session, if any.
           examples: [5]
 
+        receiver_address:
+          type: string
+          description: Address of the blind in a gateway pairing session.
+        pairing_session:
+          type: integer
+          description: Session number for gateway pairing actions.
+
     # ── Client → Server Payloads ──
 
     CmdPayload:
@@ -1539,6 +1578,51 @@ components:
         type:
           type: string
           const: learn_in_confirm_down
+
+    PairGatewayStartPayload:
+      type: object
+      additionalProperties: false
+      required: [type, receiver_address, handheld_address, handheld_channel, gateway_channel]
+      properties:
+        type:
+          type: string
+          const: pair_gateway_start
+        receiver_address:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{6}$"
+        handheld_address:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{6}$"
+        handheld_channel:
+          type: integer
+          minimum: 0
+          maximum: 255
+        gateway_channel:
+          type: integer
+          minimum: 1
+          maximum: 255
+
+    PairGatewayActionPayload:
+      type: object
+      additionalProperties: false
+      required: [type, session, action]
+      properties:
+        type:
+          type: string
+          const: pair_gateway_action
+        session:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        action:
+          $ref: "#/components/schemas/GatewayPairingAction"
+        select_as_default:
+          type: boolean
+          description: Make the verified gateway link the default when saving.
+
+    GatewayPairingAction:
+      type: string
+      enum: [confirm_up, confirm_down, test_up, test_down, stop, save, cancel]
 
     LearnInCancelPayload:
       type: object
@@ -2060,7 +2144,7 @@ components:
 
     LearnInState:
       type: string
-      enum: [idle, programming, wait_up, confirming_up, wait_down, confirming_down, complete, failed, cancelled, timed_out]
+      enum: [idle, programming, wait_up, confirming_up, wait_down, confirming_down, complete, failed, cancelled, timed_out, pair_p1, pair_p2, pair_p3, pair_wait_direction, pair_wait_up, pair_wait_down, pair_confirming, pair_test, pair_test_moving, pair_need_stop, pair_stopping, pair_can_save]
       description: Backend learn-in session state.
 
     CoverTiltMode:

@@ -61,7 +61,8 @@ function StepRow({
 }
 
 export function LearnInPanel() {
-  const state = learnIn.value
+  const current = learnIn.value
+  const state = current.receiver_address === undefined ? current : { state: 'idle', active: current.active, busy: current.busy, src_address: undefined, channel: undefined }
   const defaultSrcAddress = useComputed(() => hub.value.default_src_address || FALLBACK_SRC_ADDRESS)
   const srcAddress = useSignal(state.src_address ?? defaultSrcAddress.value)
   const appliedDefaultSrcAddress = useSignal(srcAddress.value)

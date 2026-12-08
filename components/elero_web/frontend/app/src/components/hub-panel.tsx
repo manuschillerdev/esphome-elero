@@ -7,6 +7,7 @@ import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip'
 import { Send, Info, Download, Upload } from './icons'
 import { RfPackets } from './rf-packets'
 import { LearnInPanel } from './learn-in-panel'
+import { GatewayPairingPanel } from './gateway-pairing-panel'
 import { cn } from '@/lib/utils'
 import { hub, radio, configuredFrequency, devices, filterCounts, parseFreq, showToast } from '@/store'
 import { sendRawCommand, sendSetHubConfig, sendExportConfig, sendImportConfig } from '@/ws'
@@ -631,6 +632,7 @@ export function HubPanel() {
     <div className="flex flex-col gap-6">
       <HubInfoCard />
       <BackupCard />
+      <GatewayPairingPanel />
       <LearnInPanel />
       <FrequencyCard />
       <RawTxCard />

@@ -225,8 +225,7 @@ class CommandSender : public TxClient {
     cmd.type = type;
     cmd.type2 = type == packet::msg_type::BUTTON ? packet::button::TYPE2 : packet::defaults::TYPE2;
     cmd.hop = type == packet::msg_type::BUTTON ? packet::button::HOP : packet::defaults::HOP;
-    if (type == packet::msg_type::COMMAND &&
-        (cmd_byte == packet::command::FULL_UP || cmd_byte == packet::command::FULL_DOWN)) {
+    if (type == packet::msg_type::COMMAND && packet::command::is_full_travel(cmd_byte)) {
       // Captured VarioCom long presses retain button header fields while
       // switching from selector addressing to a 24-bit receiver address.
       cmd.type2 = packet::button::TYPE2;

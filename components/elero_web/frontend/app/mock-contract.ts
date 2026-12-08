@@ -5,7 +5,7 @@ import type {
   CmdPayload, RawPayload, UpsertDevicePayload, RemoveDevicePayload,
   UpsertGroupPayload, RemoveGroupPayload, GroupCmdPayload, RestartPayload,
   SetHubConfigPayload, ExportConfigPayload, ImportConfigPayload, LearnInStartPayload,
-  LearnInConfirmUpPayload, LearnInConfirmDownPayload, LearnInCancelPayload,
+  LearnInConfirmUpPayload, LearnInConfirmDownPayload, LearnInCancelPayload, PairGatewayStartPayload, PairGatewayActionPayload,
   ConfigData, RfData, DeviceUpsertedData, CrudEventData, GroupConfig,
   GroupRemovedData, GroupStateData, StateChangedData, ErrorData, HubConfigEventData,
   ConfigSnapshot, ImportResult, LearnInStateData, LogData,
@@ -15,6 +15,7 @@ export type ClientMessage = CmdPayload | RawPayload | UpsertDevicePayload | Remo
   | UpsertGroupPayload | RemoveGroupPayload | GroupCmdPayload | RestartPayload
   | SetHubConfigPayload | ExportConfigPayload | ImportConfigPayload | LearnInStartPayload
   | LearnInConfirmUpPayload | LearnInConfirmDownPayload | LearnInCancelPayload
+  | PairGatewayStartPayload | PairGatewayActionPayload
 
 export interface Events {
   config: ConfigData

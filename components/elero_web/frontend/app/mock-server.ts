@@ -5,13 +5,14 @@ import { envelope, readCommand, type ClientMessage, type Events } from './mock-c
 import type {
   ConfigData, DeviceSnapshot, DeviceAction, DeviceUpsertedData, DeviceType,
   GroupConfig, GroupStateData, StateChangedData, RfStateName, RfData,
-  LearnInStateData, LearnInState, ConfigSnapshot, ImportResult,
+  LearnInStateData, LearnInState, ConfigSnapshot, ImportResult, PairGatewayActionPayload,
 } from './src/generated/index'
 
 // This simulates a gateway for UI development, not RF framing/encryption or motor firmware.
 const PORT = Number(process.env.MOCK_PORT ?? 8080)
 const DEFAULT_NAME = 'Mock Elero Gateway'
 const STEP_MS = 300
+const GATEWAY_ADDRESS = '0x000001'
 const hex = (value: number, width = 2) => `0x${value.toString(16).padStart(width, '0')}`
 const defaults = { command_up: '0x20', command_down: '0x40', command_stop: '0x10', command_check: '0x00', command_tilt: '0x24' }
 type Motion = { from: number; target: number; started: number; duration: number }
@@ -27,6 +28,7 @@ const devices = new Map<string, Device>()
 const groups = new Map<string, GroupConfig>()
 const publishedGroups = new Map<string, string>()
 let learn: LearnInStateData = { state: 'idle', active: false, busy: false }
+let pairingSession = 0
 let learnStep: ReturnType<typeof setTimeout> | undefined
 let learnTimeout: ReturnType<typeof setTimeout> | undefined
 let restarting = false
@@ -146,15 +148,16 @@ function groupState(group: GroupConfig): GroupStateData {
 }
 function config(): ConfigData {
   const data: ConfigData = { hub: { device: 'lilygo-t-embed', version: '0.0.0-mock', mode: 'mqtt', crud: true,
-    name: nameOverride || DEFAULT_NAME, default_src_address: '0x000001' },
+    name: nameOverride || DEFAULT_NAME, default_src_address: GATEWAY_ADDRESS },
     radio: { chipset: 'cc1101', rx_sensitivity: -104, freq: { freq0: '0x7a', freq1: '0x71', freq2: '0x21' } },
     blinds: [], lights: [], remotes: [], groups: [...groups.values()].map(g => ({ ...g, state: groupState(g) })) }
   for (const device of devices.values()) {
     const c = configEvent(device)
     const { device_type: type, ...entry } = c
-    const live = snapshot(device)
+    const { state, rssi, last_seen, ha_state } = snapshot(device)
+    const live = { state, rssi, last_seen }
     if (type === 'cover') data.blinds.push({ ...entry, name: c.name ?? '', channel: c.channel!, remote: c.remote!, enabled: c.enabled!,
-      open_ms: c.open_ms!, close_ms: c.close_ms!, poll_ms: c.poll_ms!, supports_tilt: c.supports_tilt!, movement_mode: device.config.movement_mode ?? 'standard', tilt_mode: device.config.tilt_mode ?? 'preset', ...live, position: device.value })
+      open_ms: c.open_ms!, close_ms: c.close_ms!, poll_ms: c.poll_ms!, supports_tilt: c.supports_tilt!, movement_mode: device.config.movement_mode ?? 'standard', tilt_mode: device.config.tilt_mode ?? 'preset', ...live, ha_state, position: device.value })
     else if (type === 'light') data.lights.push({ ...entry, name: c.name ?? '', channel: c.channel!, remote: c.remote!, enabled: c.enabled!, dim_ms: c.dim_ms!, ...live, brightness: device.value, is_on: device.value > 0 })
     else data.remotes.push({ address: entry.address, name: entry.name ?? '', updated_at: entry.updated_at })
   }
@@ -335,8 +338,10 @@ function restore(s: ConfigSnapshot): ImportResult {
   return result
 }
 function learnState(state: LearnInState) {
-  const active = ['programming', 'wait_up', 'confirming_up', 'wait_down', 'confirming_down'].includes(state)
-  learn = { ...learn, state, active, busy: ['programming', 'confirming_up', 'confirming_down'].includes(state) }
+  const active = !['idle', 'complete', 'cancelled', 'failed', 'timed_out'].includes(state)
+  const busy = ['programming', 'confirming_up', 'confirming_down', 'pair_p1', 'pair_p2', 'pair_p3',
+    'pair_confirming', 'pair_test_moving', 'pair_stopping'].includes(state)
+  learn = { ...learn, state, active, busy }
   if (!active) { clearTimeout(learnStep); clearTimeout(learnTimeout) }
   broadcast('learn_in_state', learn); log(`Learn-in: ${state}`)
 }
@@ -346,6 +351,60 @@ function learnTransition(pending: LearnInState, next: LearnInState) {
   rf(virtual, pending === 'programming' ? '0x80' : pending === 'confirming_up' ? '0x20' : '0x40', true,
     { type: pending === 'programming' ? '0x70' : '0x44' })
   learnStep = setTimeout(() => learnState(process.env.MOCK_LEARN_IN_FAILURE === '1' ? 'failed' : next), STEP_MS)
+}
+function pairTransition(pending: LearnInState, onSuccess: () => void) {
+  learnState(pending)
+  learnStep = setTimeout(() => {
+    if (process.env.MOCK_LEARN_IN_FAILURE === '1') learnState('failed')
+    else onSuccess()
+  }, STEP_MS)
+}
+function pairGatewayAction(m: PairGatewayActionPayload) {
+  const { receiver_address: receiver, state, channel } = learn
+  if (!learn.active || receiver === undefined || channel === undefined || m.session !== learn.pairing_session) {
+    throw new Error('Pairing session has ended.')
+  }
+  const blind = find(receiver)
+  switch (m.action) {
+    case 'cancel': learnState('cancelled'); return
+    case 'confirm_up':
+    case 'confirm_down': {
+      if (state !== 'pair_wait_direction' && state !== 'pair_wait_up' && state !== 'pair_wait_down' && state !== 'pair_test') break
+      const confirmingUp = m.action === 'confirm_up'
+      const direction = confirmingUp ? 'pair_wait_up' : 'pair_wait_down'
+      const next = state === 'pair_wait_direction' ? (confirmingUp ? 'pair_wait_down' : 'pair_wait_up')
+        : direction === state ? 'pair_test' : state
+      pairTransition('pair_confirming', () => learnState(next))
+      return
+    }
+    case 'test_up':
+    case 'test_down':
+    case 'stop': {
+      const stop = m.action === 'stop'
+      if (stop ? state !== 'pair_need_stop' : state !== 'pair_test' && state !== 'pair_can_save') break
+      const action = stop ? 'stop' : m.action === 'test_up' ? 'up' : 'down'
+      pairTransition(stop ? 'pair_stopping' : 'pair_test_moving', () => {
+        rf(blind, commandByte(blind, action), true, { src: GATEWAY_ADDRESS, channel, type: '0x6a' })
+        act(blind, action, 'hub', false)
+        learnState(stop ? 'pair_can_save' : 'pair_need_stop')
+      })
+      return
+    }
+    case 'save': {
+      if (state !== 'pair_can_save') break
+      const links = blind.config.links ?? []
+      const candidate = { src_address: GATEWAY_ADDRESS, channel }
+      const existing = links.findIndex(link => link.src_address === candidate.src_address && link.channel === channel)
+      const index = existing < 0 ? links.length : existing
+      if (existing < 0) blind.config.links = [...links, candidate]
+      if (m.select_as_default) blind.config.default_link = index
+      blind.updatedAt = now()
+      broadcast('device_upserted', configEvent(blind))
+      learnState('complete')
+      return
+    }
+  }
+  throw new Error('This action is not available in the current pairing step.')
 }
 function handle(ws: WebSocket, m: ClientMessage) {
   if (restarting) throw new Error('Gateway is restarting')
@@ -412,7 +471,7 @@ function handle(ws: WebSocket, m: ClientMessage) {
     case 'learn_in_start':
       if (learn.active) throw new Error('Learn-in already active')
       if (m.session_timeout_ms !== undefined && (m.session_timeout_ms <= 0 || m.session_timeout_ms > 0x7fffffff)) throw new Error('Invalid session timeout')
-      learn = { ...learn, src_address: address(m.src_address), channel: m.channel }
+      learn = { state: 'idle', active: false, busy: false, src_address: address(m.src_address), channel: m.channel }
       learnTransition('programming', 'wait_up')
       learnTimeout = setTimeout(() => learnState('timed_out'), m.session_timeout_ms ?? 300000)
       break
@@ -422,7 +481,27 @@ function handle(ws: WebSocket, m: ClientMessage) {
     case 'learn_in_confirm_down':
       if (learn.state !== 'wait_down') throw new Error('Learn-in is not waiting for down confirmation')
       learnTransition('confirming_down', 'complete'); break
-    case 'learn_in_cancel': if (learn.active) learnState('cancelled'); else send(ws, 'learn_in_state', learn); break
+    case 'learn_in_cancel':
+      if (learn.active && learn.receiver_address === undefined) learnState('cancelled')
+      else send(ws, 'learn_in_state', learn)
+      break
+    case 'pair_gateway_start': {
+      if (learn.active) throw new Error('Pairing is already active.')
+      const blind = find(address(m.receiver_address))
+      if (blind.config.device_type !== 'cover' || m.handheld_address === GATEWAY_ADDRESS ||
+          !blind.config.links?.some(link => link.src_address === m.handheld_address && link.channel === m.handheld_channel)) {
+        throw new Error('Select a saved blind and its working handheld link.')
+      }
+      if (blind.config.links.some(link => link.src_address === GATEWAY_ADDRESS && link.channel === m.gateway_channel)) {
+        throw new Error('This gateway link is already saved.')
+      }
+      learn = { state: 'idle', active: false, busy: false, src_address: GATEWAY_ADDRESS, channel: m.gateway_channel,
+        receiver_address: blind.config.dst_address, pairing_session: ++pairingSession }
+      pairTransition('pair_p1', () => pairTransition('pair_p2', () => pairTransition('pair_p3', () => learnState('pair_wait_direction'))))
+      learnTimeout = setTimeout(() => learnState('timed_out'), 300000)
+      break
+    }
+    case 'pair_gateway_action': pairGatewayAction(m); break
     case 'restart':
       restarting = true; log('Restarting gateway')
       clearTimeout(learnStep); clearTimeout(learnTimeout)

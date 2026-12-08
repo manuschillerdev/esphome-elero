@@ -12,9 +12,7 @@
 #include "esphome/core/application.h"
 #include "esphome/components/logger/logger.h"
 #include "esphome/components/json/json_util.h"
-#ifdef USE_ESP32
-#include "esp_mac.h"
-#endif
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -71,19 +69,9 @@ static void stream_index_body(struct mg_connection *c) {
   }
 }
 
-static uint32_t derive_default_virtual_remote_address() {
-#ifdef USE_ESP32
-  uint8_t mac[6] = {0};
-  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-    return 0x000001;
-  }
-  uint32_t addr = (static_cast<uint32_t>(mac[3]) << 16) |
-                  (static_cast<uint32_t>(mac[4]) << 8) |
-                  static_cast<uint32_t>(mac[5]);
-  return addr != 0 ? addr : 0x000001;
-#else
-  return 0x000001;
-#endif
+static uint32_t default_virtual_remote_address(const Elero &hub) {
+  const uint32_t address = hub.gateway_address();
+  return address != 0 ? address : 0x000001;
 }
 
 /// Parse hex string ("0xNN" or decimal) to uint8_t, returning default if missing/null
@@ -102,6 +90,14 @@ static uint32_t parse_hex32(JsonObject root, const char *key) {
     return (uint32_t) strtoul(root[key].as<const char *>(), nullptr, 0);
   }
   return root[key].as<uint32_t>();
+}
+
+static uint32_t parse_pairing_address(JsonVariantConst field) {
+  const auto *text = field.as<const char *>();
+  if (text == nullptr || strlen(text) != 8 || text[0] != '0' || text[1] != 'x') return 0;
+  uint32_t address = 0;
+  const auto result = std::from_chars(text + 2, text + 8, address, 16);
+  return result.ec == std::errc{} && result.ptr == text + 8 ? address : 0;
 }
 
 /// Parse "cover"/"light"/"remote" into DeviceType enum. Returns false if invalid.
@@ -173,12 +169,14 @@ void EleroWebServer::loop() {
       active != this->last_learn_in_active_ ||
       busy != this->last_learn_in_busy_ ||
       src != this->last_learn_in_src_ ||
-      channel != this->last_learn_in_channel_) {
+      channel != this->last_learn_in_channel_ ||
+      learn_in.pairing_session() != this->last_pairing_session_) {
     this->last_learn_in_state_ = state;
     this->last_learn_in_active_ = active;
     this->last_learn_in_busy_ = busy;
     this->last_learn_in_src_ = src;
     this->last_learn_in_channel_ = channel;
+    this->last_pairing_session_ = learn_in.pairing_session();
     this->ws_broadcast("learn_in_state", this->build_learn_in_state_json_());
   }
 }
@@ -467,6 +465,8 @@ void EleroWebServer::handle_ws_message(struct mg_connection *c, struct mg_ws_mes
     if (type == "learn_in_confirm_up") { this->handle_learn_in_confirm_up_(c); return true; }
     if (type == "learn_in_confirm_down") { this->handle_learn_in_confirm_down_(c); return true; }
     if (type == "learn_in_cancel") { this->handle_learn_in_cancel_(c); return true; }
+    if (type == "pair_gateway_start") { this->handle_pair_gateway_start_(c, root); return true; }
+    if (type == "pair_gateway_action") { this->handle_pair_gateway_action_(c, root); return true; }
     if (type == "restart") { App.safe_reboot(); return true; }
 
     if (type == "raw") {
@@ -553,7 +553,7 @@ std::string EleroWebServer::build_config_json() {
     // Assign std::string by value — ArduinoJson copies, so we don't depend on
     // the registry's std::string outliving the document.
     hub["name"] = registry ? registry->hub_display_name() : App.get_name();
-    hub["default_src_address"] = hex_str(derive_default_virtual_remote_address());
+    hub["default_src_address"] = hex_str(default_virtual_remote_address(*this->parent_));
 
     // radio — RF hardware configuration and capabilities
     auto *drv = this->parent_->get_driver();
@@ -696,6 +696,10 @@ std::string EleroWebServer::build_learn_in_state_json_() const {
     if (learn_in.src_addr() != 0) {
       root["src_address"] = hex_str(learn_in.src_addr());
       root["channel"] = learn_in.channel();
+    }
+    if (learn_in.receiver() != 0) {
+      root["receiver_address"] = hex_str(learn_in.receiver());
+      root["pairing_session"] = learn_in.pairing_session();
     }
   });
 }
@@ -1275,7 +1279,7 @@ void EleroWebServer::handle_learn_in_start_(struct mg_connection *c, JsonObject 
   LearnInStartRequest request{};
   request.src_addr = parse_hex32(root, "src_address");
   if (request.src_addr == 0) {
-    request.src_addr = derive_default_virtual_remote_address();
+    request.src_addr = default_virtual_remote_address(*this->parent_);
   }
   request.channel = root["channel"] | 0;
   request.packets = parse_hex_or(root, "packets", packet::program::PACKETS);
@@ -1311,6 +1315,41 @@ void EleroWebServer::handle_learn_in_cancel_(struct mg_connection *c) {
   }
   this->parent_->cancel_learn_in();
   this->ws_broadcast("learn_in_state", this->build_learn_in_state_json_());
+}
+
+void EleroWebServer::handle_pair_gateway_start_(struct mg_connection *c, JsonObject root) {
+  const auto receiver = parse_pairing_address(root["receiver_address"]);
+  const auto handheld = parse_pairing_address(root["handheld_address"]);
+  const char *error = "Invalid blind, handheld link, or gateway channel.";
+  if (this->parent_ && receiver != 0 && handheld != 0 &&
+      root["handheld_channel"].is<uint8_t>() && root["gateway_channel"].is<uint8_t>()) {
+    error = this->parent_->start_gateway_pairing(receiver, handheld, root["handheld_channel"].as<uint8_t>(),
+                                                 root["gateway_channel"].as<uint8_t>());
+  }
+  if (error != nullptr) {
+    this->ws_send(c, "error", build_web_json([&](JsonObject r) { r["msg"] = error; }));
+  }
+}
+
+void EleroWebServer::handle_pair_gateway_action_(struct mg_connection *c, JsonObject root) {
+  using Action = Elero::GatewayPairingAction;
+  static constexpr std::pair<std::string_view, Action> actions[] = {
+      {"confirm_up", Action::CONFIRM_UP}, {"confirm_down", Action::CONFIRM_DOWN},
+      {"test_up", Action::TEST_UP}, {"test_down", Action::TEST_DOWN},
+      {"stop", Action::STOP}, {"save", Action::SAVE}, {"cancel", Action::CANCEL},
+  };
+  const std::string_view name = root["action"] | "";
+  const auto *action = std::find_if(std::begin(actions), std::end(actions),
+                                    [name](const auto &entry) { return entry.first == name; });
+  const char *error = "Invalid gateway pairing action.";
+  if (this->parent_ && action != std::end(actions) && root["session"].is<uint32_t>() &&
+      (root["select_as_default"].isNull() || root["select_as_default"].is<bool>())) {
+    error = this->parent_->gateway_pairing_action(root["session"].as<uint32_t>(), action->second,
+                                                  root["select_as_default"] | false);
+  }
+  if (error != nullptr) {
+    this->ws_send(c, "error", build_web_json([&](JsonObject r) { r["msg"] = error; }));
+  }
 }
 
 }  // namespace elero

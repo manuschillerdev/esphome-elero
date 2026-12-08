@@ -1,5 +1,6 @@
 #include "rf_transport.h"
 #include "radio_rx.h"
+#include "time_provider.h"
 
 namespace esphome::elero {
 
@@ -15,6 +16,11 @@ void RfTransport::start_request_(const RfTaskRequest &request) {
   switch (request.type) {
     case RfTaskRequest::Type::TX: {
       const size_t size = packet::build_command_packet(request.cmd, this->tx_buffer_);
+      if (request.tx_window &&
+          (!request.client->claim_tx_attempt(request.attempt) ||
+           request.tx_window->expired(get_time_provider().millis()))) {
+        return;
+      }
       const TxResult result{request.client, false, request.attempt};
       if (size != 0 && !this->driver_.failed() &&
           this->driver_.load_and_transmit(this->tx_buffer_, size)) {

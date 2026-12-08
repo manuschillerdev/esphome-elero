@@ -25,5 +25,13 @@ interface LearnInStateData {
    * @example 5
    */
   'channel'?: number;
+  /**
+   * Address of the blind in a gateway pairing session.
+   */
+  'receiver_address'?: string;
+  /**
+   * Session number for gateway pairing actions.
+   */
+  'pairing_session'?: number;
 }
 export type { LearnInStateData };
