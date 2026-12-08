@@ -47,9 +47,11 @@ class MqttCoverTest : public DeviceRegistryTest {
     void SetUp() override {
         DeviceRegistryTest::SetUp();
         mock_time_.advance(1000);
+        registry_.set_nvs_enabled(true);
         registry_.init_preferences();
         registry_.add_adapter(&mqtt_);
         registry_.setup_adapters();
+        registry_.restore_all();
     }
 
     JsonDocument discovery() {
@@ -496,7 +498,7 @@ TEST_F(MqttCoverTest, HandsetDiscoveryAndCommandsUseSavedChannels) {
     auto *light = add_light();
     NvsDeviceConfig remote{};
     remote.type = DeviceType::REMOTE;
-    remote.dst_address = cover->config.src_address;
+    remote.dst_address = cover->default_control_link()->transmitter();
     remote.set_name("Handheld");
     ASSERT_NE(registry_.upsert(remote), nullptr);
 
@@ -654,7 +656,6 @@ TEST_F(MqttCoverTest, RejectsInvalidPositionTextBeforeMovingTheCover) {
 }
 
 TEST_F(MqttCoverTest, RestoreKeepsLastReportedLightStateUntilNextReport) {
-    registry_.set_nvs_enabled(true);
     auto *old = add_light();
     const auto addr = old->config.dst_address;
     const std::string topic = "elero/light/c41a2b/state";

@@ -13,6 +13,7 @@
 #pragma once
 
 #include "device_type.h"
+#include "control_link.h"
 #include "nvs_config.h"
 #include "cover_sm.h"
 #include "light_sm.h"
@@ -112,6 +113,7 @@ using DeviceLogic = std::variant<CoverDevice, LightDevice, RemoteDevice>;
 struct Device {
     bool            active{false};       ///< false = empty slot
     NvsDeviceConfig config;              ///< Persistence format, used directly
+    ControlRoutes   control_routes;      ///< Cover links and default selection
     RfMeta          rf;                  ///< Shared RF metadata
     DeviceLogic     logic;               ///< Type-specific state (movable)
     CommandSender   sender;              ///< TX queue (non-movable, shared by covers/lights)
@@ -135,6 +137,23 @@ struct Device {
     [[nodiscard]] bool is_remote() const {
         return std::holds_alternative<RemoteDevice>(logic);
     }
+
+    template<typename F> void for_each_control_link(F &&fn) const {
+        if (is_cover()) {
+            for (const auto link : control_routes.links()) fn(link);
+        } else if (const auto link = default_control_link()) {
+            fn(*link);
+        }
+    }
+
+    [[nodiscard]] std::optional<ControlLink> default_control_link() const {
+        if (config.is_cover()) return control_routes.selected();
+        if (config.is_light()) {
+            const auto link = ControlLink::from(config.src_address, config.channel);
+            if (link.valid()) return link;
+        }
+        return std::nullopt;
+    }
 };
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -155,13 +174,25 @@ inline light_sm::Context light_context(const NvsDeviceConfig &cfg) {
 // DEVICE LIFECYCLE HELPERS
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// Convert a released cover record or backup to its single saved route.
+inline ControlRoutes legacy_control_routes(const NvsDeviceConfig &config) {
+    ControlRoutes routes;
+    if (config.is_cover()) {
+        const auto link = ControlLink::from(config.src_address, config.channel);
+        if (routes.add(link)) routes.select(link);
+    }
+    return routes;
+}
+
 /// Configure a CommandSender's command template from device config.
 /// Uses 0x6A targeted command packets (29 bytes, with dst_addr).
-inline void configure_sender(CommandSender &sender, const NvsDeviceConfig &cfg) {
-    auto &cmd = sender.command();
+inline void configure_sender(Device &dev) {
+    const auto &cfg = dev.config;
+    const auto route = dev.default_control_link().value_or(ControlLink{});
+    auto &cmd = dev.sender.command();
     cmd.dst_addr = cfg.dst_address;
-    cmd.src_addr = cfg.src_address;
-    cmd.channel = cfg.channel;
+    cmd.src_addr = route.transmitter();
+    cmd.channel = route.channel();
     cmd.type = packet::msg_type::COMMAND;
     cmd.type2 = cfg.type2;
     cmd.hop = cfg.hop;
@@ -170,9 +201,10 @@ inline void configure_sender(CommandSender &sender, const NvsDeviceConfig &cfg) 
 }
 
 /// Initialize a device slot from config.
-inline void init_device(Device &dev, const NvsDeviceConfig &cfg) {
+inline void init_device(Device &dev, const NvsDeviceConfig &cfg, ControlRoutes routes = {}) {
     dev.active = true;
     dev.config = cfg;
+    dev.control_routes = std::move(routes);
     dev.rf = {};
     dev.last_published_ms = 0;
 
@@ -181,12 +213,12 @@ inline void init_device(Device &dev, const NvsDeviceConfig &cfg) {
             dev.logic = CoverDevice{};
             auto &cover = std::get<CoverDevice>(dev.logic);
             cover.poll.interval_ms = packet::timing::DEFAULT_POLL_INTERVAL_MS;
-            configure_sender(dev.sender, cfg);
+            configure_sender(dev);
             break;
         }
         case DeviceType::LIGHT:
             dev.logic = LightDevice{};
-            configure_sender(dev.sender, cfg);
+            configure_sender(dev);
             break;
         case DeviceType::REMOTE:
             dev.logic = RemoteDevice{};
@@ -198,6 +230,7 @@ inline void init_device(Device &dev, const NvsDeviceConfig &cfg) {
 inline void deactivate_device(Device &dev) {
     dev.active = false;
     dev.config = NvsDeviceConfig{};
+    dev.control_routes = {};
     dev.rf = {};
     dev.last_published_ms = 0;
     dev.logic = CoverDevice{};  // Reset variant to default
@@ -205,9 +238,10 @@ inline void deactivate_device(Device &dev) {
 }
 
 /// Update a device's config without destroying state.
-inline void update_device_config(Device &dev, const NvsDeviceConfig &cfg) {
+inline void update_device_config(Device &dev, const NvsDeviceConfig &cfg, ControlRoutes routes) {
     dev.config = cfg;
-    configure_sender(dev.sender, cfg);
+    dev.control_routes = std::move(routes);
+    configure_sender(dev);
 
     // poll interval is hardcoded (DEFAULT_POLL_INTERVAL_MS), no config update needed
 }

@@ -1,4 +1,5 @@
 import {DeviceType} from './DeviceType';
+import {ControlLink} from './ControlLink';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
 /**
@@ -22,6 +23,11 @@ interface DeviceUpsertedData {
    * @example Living Room Blind
    */
   'name'?: string;
+  'links'?: ControlLink[];
+  /**
+   * Index in links. Null if the cover has no default route.
+   */
+  'default_link'?: number | null;
   /**
    * RF channel number (covers and lights only)
    * @example 5

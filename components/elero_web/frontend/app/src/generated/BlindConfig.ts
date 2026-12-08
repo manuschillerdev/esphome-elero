@@ -1,3 +1,4 @@
+import {ControlLink} from './ControlLink';
 import {HaCoverState} from './HaCoverState';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
@@ -12,6 +13,11 @@ interface BlindConfig {
    * @example Living Room Blind
    */
   'name': string;
+  'links'?: ControlLink[];
+  /**
+   * Index in links. Null if the cover has no default route.
+   */
+  'default_link'?: number | null;
   /**
    * RF channel number
    * @example 5

@@ -111,6 +111,11 @@ flash, then add devices through the web UI:
 
 To restore from a backup (or migrate from older YAML): Hub → Backup & Restore → **Restore from backup**.
 
+During a timed move to an intermediate position, wait for the cover to stop
+before you change its default route or movement settings, or remove it. The
+gateway keeps the route available for the automatic STOP. You can add another
+link without changing the default route during the move.
+
 ### Per-device fields managed in the UI
 
 These are stored in `NvsDeviceConfig` (see `components/elero/nvs_config.h`)

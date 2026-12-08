@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "elero_web/web_json.h"
+#include "elero_web/control_routes_json.h"
 
 using esphome::elero::build_web_json;
 
@@ -38,4 +39,47 @@ TEST(WebJson, FullDeviceListAndEnvelopeExceedEspHomeSerializationCap) {
 
 TEST(WebJson, EmptyDocumentRemainsValid) {
   EXPECT_EQ(build_web_json([](JsonObject) {}), "{}");
+}
+
+TEST(WebJson, CoverLinksRoundTripWithAndWithoutDefault) {
+  using namespace esphome::elero;
+  ControlRoutes routes;
+  const auto channel_zero = ControlLink::from(0xAABBCC, 0);
+  const auto alternate = ControlLink::from(0xDDEEFF, 83);
+  ASSERT_TRUE(routes.add(alternate));
+  ASSERT_TRUE(routes.add(channel_zero));
+  for (const bool select : {false, true}) {
+    if (select) ASSERT_TRUE(routes.select(channel_zero));
+    const auto json = build_web_json([&](JsonObject root) { write_control_routes(root, routes); });
+    JsonDocument document;
+    ASSERT_FALSE(deserializeJson(document, json));
+    EXPECT_EQ(document["links"][1]["src_address"], "0xaabbcc");
+    EXPECT_EQ(document["links"][1]["channel"], 0);
+    if (select) EXPECT_EQ(document["default_link"], 1);
+    else EXPECT_TRUE(document["default_link"].isNull());
+    std::string error;
+    const auto parsed = read_control_routes(document.as<JsonObjectConst>(), error);
+    ASSERT_TRUE(parsed) << error;
+    EXPECT_EQ(parsed->links().size(), 2u);
+    EXPECT_TRUE(parsed->contains(alternate));
+    EXPECT_EQ(parsed->selected(), select ? std::optional{channel_zero} : std::nullopt);
+  }
+}
+
+TEST(WebJson, InvalidCoverLinksAreRejected) {
+  using namespace esphome::elero;
+  for (const auto *json : {
+      R"({"links":[{"src_address":"0xaabbcc","channel":0},{"src_address":"0xaabbcc","channel":0}],"default_link":0})",
+      R"({"links":[],"default_link":0})",
+      R"({"links":[{"src_address":"0xaabbcc","channel":0}],"default_link":0.1})",
+      R"({"links":[{"src_address":"0xaabbcc","channel":256}],"default_link":null})",
+      R"({"links":[{"src_address":"0xaabbcc"}],"default_link":null})",
+      R"({"links":[]})",
+  }) {
+    JsonDocument document;
+    ASSERT_FALSE(deserializeJson(document, json));
+    std::string error;
+    EXPECT_FALSE(read_control_routes(document.as<JsonObjectConst>(), error)) << json;
+    EXPECT_FALSE(error.empty());
+  }
 }

@@ -17,6 +17,7 @@
 #include "overloaded.h"
 #include "esphome/core/preferences.h"
 #include <array>
+#include <bitset>
 #include <concepts>
 #include <optional>
 #include <span>
@@ -40,6 +41,9 @@ class DeviceRegistry {
     /// Enable NVS persistence (MQTT/NVS modes). Must be called before setup.
     void set_nvs_enabled(bool en) { nvs_enabled_ = en; }
     [[nodiscard]] bool is_nvs_enabled() const { return nvs_enabled_; }
+
+    /// Device writes require a complete, unambiguous set of saved identities.
+    [[nodiscard]] bool can_save_devices() const { return nvs_enabled_ && slots_restored_ && invalid_device_slots_.none(); }
 
     /// Set/get hub operating mode (for web UI mode reporting).
     void set_hub_mode(HubMode m) { mode_ = m; }
@@ -69,8 +73,15 @@ class DeviceRegistry {
 
     /// Add or update a device with NVS persistence.
     /// If address+type already exists, updates config.
-    /// Returns pointer to the device slot, or nullptr if no free slot.
-    Device *upsert(const NvsDeviceConfig &config);
+    /// Omit routes for a legacy edit. An explicit set replaces the saved routes.
+    /// Returns the device after save, or nullptr if validation or persistence fails.
+    Device *upsert(const NvsDeviceConfig &config, std::optional<ControlRoutes> routes = std::nullopt);
+
+    bool add_control_link(Device &cover, ControlLink link, bool select = false);
+    bool select_control_link(Device &cover, ControlLink link);
+    bool forget_control_link(Device &cover, ControlLink link);
+
+    static constexpr const char *SELECT_ROUTE_MESSAGE = "Select a default remote for this cover";
 
     /// Remove a device by address and type. Returns true if found and removed.
     bool remove(uint32_t address, DeviceType type);
@@ -113,7 +124,7 @@ class DeviceRegistry {
     /// Dispatch a command byte to a cover device (open/close/stop + FSM + enqueue + poll).
     /// Returns queue admission, not confirmation from the receiver.
     bool command_cover(Device &dev, uint8_t cmd_byte);
-    bool command_cover_action(Device &dev, const char *action);
+    bool command_cover_action(Device &dev, const char *action, std::string *error = nullptr);
     /// Entity-bound route: resolve the current cover by ID and require it to be
     /// published, except for explicit STOP. Manual controls use Device& above.
     bool command_cover_action(uint32_t address, const char *action);
@@ -213,16 +224,6 @@ class DeviceRegistry {
     static constexpr size_t max_devices() { return MAX_DEVICES; }
 
     // ═════════════════════════════════════════════════════════════════════════
-    // PERSISTENCE
-    // ═════════════════════════════════════════════════════════════════════════
-
-    /// Persist a single device to NVS.
-    void persist(Device &dev, size_t slot_idx);
-
-    /// Persist a device (finds slot index automatically).
-    void persist(Device &dev);
-
-    // ═════════════════════════════════════════════════════════════════════════
     // HUB-LEVEL CONFIG (user-overridable hub display name)
     // ═════════════════════════════════════════════════════════════════════════
 
@@ -252,9 +253,10 @@ class DeviceRegistry {
     template<typename Receiver, typename F>
     static void for_each_handset_receiver_(Receiver &slots, uint32_t transmitter, F &&fn) {
         for (auto &dev : slots) {
-            if (dev.active && !dev.is_remote() && dev.config.src_address == transmitter) {
-                fn(dev, dev.config.channel);
-            }
+            if (!dev.active) continue;
+            dev.for_each_control_link([&](ControlLink link) {
+                if (link.transmitter() == transmitter) fn(dev, link.channel());
+            });
         }
     }
     struct HandsetPlan;
@@ -273,8 +275,8 @@ class DeviceRegistry {
     bool nvs_enabled_{false};
     HubMode mode_{HubMode::NATIVE};
 
-    // NVS preference handles (one per slot)
-    ESPPreferenceObject prefs_[MAX_DEVICES]{};
+    std::bitset<MAX_DEVICES> invalid_device_slots_;
+    bool slots_restored_{false};
     ESPPreferenceObject group_prefs_[MAX_GROUPS]{};
     bool prefs_initialized_{false};
 
@@ -287,6 +289,8 @@ class DeviceRegistry {
     void update_hub_display_name_();
 
     // ── Internal helpers ──
+    bool save_device_(size_t index, NvsDeviceConfig &config, const ControlRoutes &routes);
+    bool save_control_routes_(Device &cover, ControlRoutes routes);
     Device *find_free_slot_();
     NvsGroupConfig *find_free_group_slot_();
     [[nodiscard]] bool validate_group_(const NvsGroupConfig &config, std::string *error) const;

@@ -902,6 +902,27 @@ components:
           description: FREQ0 register (hex string). 0x7a = 868.35 MHz, 0xc0 = 868.95 MHz.
           examples: ["0x7a"]
 
+    ControlLink:
+      type: object
+      additionalProperties: false
+      required: [src_address, channel]
+      properties:
+        src_address:
+          type: string
+          pattern: "^0x[0-9a-fA-F]{1,6}$"
+          description: Transmitter address.
+        channel:
+          type: integer
+          minimum: 0
+          maximum: 255
+          description: Channel on the transmitter.
+
+    DefaultControlLink:
+      type: [integer, "null"]
+      minimum: 0
+      maximum: 254
+      description: Index in links. Null if the cover has no default route.
+
     BlindConfig:
       type: object
       additionalProperties: false
@@ -915,6 +936,14 @@ components:
           type: string
           description: Entity name
           examples: ["Living Room Blind"]
+        links:
+          type: array
+          uniqueItems: true
+          maxItems: 255
+          items:
+            $ref: "#/components/schemas/ControlLink"
+        default_link:
+          $ref: "#/components/schemas/DefaultControlLink"
         channel:
           type: integer
           description: RF channel number
@@ -1233,6 +1262,14 @@ components:
           type: string
           description: Display name
           examples: ["Living Room Blind"]
+        links:
+          type: array
+          uniqueItems: true
+          maxItems: 255
+          items:
+            $ref: "#/components/schemas/ControlLink"
+        default_link:
+          $ref: "#/components/schemas/DefaultControlLink"
         channel:
           type: integer
           description: RF channel number (covers and lights only)
@@ -1764,7 +1801,7 @@ components:
     ConfigSnapshot:
       type: object
       additionalProperties: false
-      required: [snapshot_version, exported_at, exporter, hub, devices, groups]
+      required: [snapshot_version, exported_at, exporter, hub, devices]
       description: |
         Versioned configuration backup. `snapshot_version` is bumped on
         breaking schema changes; the import handler rejects unknown versions.
@@ -1772,10 +1809,10 @@ components:
         snapshot_version:
           type: integer
           description: |
-            Snapshot envelope version (currently 2). Must match the C++
+            Snapshot envelope version (currently 3). Must match the C++
             `SNAPSHOT_VERSION` const in `components/elero_web/elero_web_server.cpp` —
             the import handler rejects newer values it doesn't recognise.
-          examples: [2]
+          examples: [3]
         exported_at:
           type: integer
           description: Timestamp (millis() since boot on the source device) when exported.
@@ -1830,6 +1867,8 @@ components:
         One device. Mirrors `NvsDeviceConfig` fields. Address fields are
         hex strings (e.g., "0xa831e5"); the import handler accepts both
         hex strings and decimal integers for backward compatibility.
+        Version 3 covers contain links and default_link. Earlier cover entries
+        use src_address and channel.
       properties:
         device_type:
           $ref: "#/components/schemas/DeviceType"
@@ -1838,11 +1877,19 @@ components:
           examples: ["0xa831e5"]
         src_address:
           type: string
-          description: Source/remote address (covers and lights only).
+          description: Transmitter address for lights and for covers in versions 1 and 2.
           examples: ["0xb42f01"]
+        links:
+          type: array
+          uniqueItems: true
+          maxItems: 255
+          items:
+            $ref: "#/components/schemas/ControlLink"
+        default_link:
+          $ref: "#/components/schemas/DefaultControlLink"
         channel:
           type: integer
-          description: RF channel (covers and lights only).
+          description: Transmitter channel for lights and for covers in versions 1 and 2.
           examples: [5]
         name:
           type: string

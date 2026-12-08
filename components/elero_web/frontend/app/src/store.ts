@@ -5,7 +5,7 @@ import type {
   ConfigData, RfData, DeviceType, CrudEventData, DeviceUpsertedData,
   StateChangedData, FreqConfig, HubMode, HubConfig, HubConfigEventData, RadioConfig,
   BlindConfig, LightConfig, RemoteConfig, GroupConfig as WireGroupConfig, GroupRemovedData,
-  RfStateName,
+  RfStateName, ControlLink,
   ConfigSnapshot, ImportResult, LearnInStateData, GroupStateData,
 } from '@/generated'
 
@@ -47,6 +47,8 @@ export interface Device extends CoverCommandBytes {
   channel: number
   remote: string
   pairings: DevicePairing[]
+  links: ControlLink[]
+  default_link: number | null
   name: string
   open_ms: number
   close_ms: number
@@ -151,6 +153,8 @@ function makeDevice(partial: Partial<Device> & { address: string; type: DeviceTy
     channel: 0,
     remote: '',
     pairings: [],
+    links: [],
+    default_link: null,
     name: '',
     open_ms: 0,
     close_ms: 0,
@@ -163,11 +167,23 @@ function makeDevice(partial: Partial<Device> & { address: string; type: DeviceTy
   }
 }
 
+function coverRoutes(config: Pick<BlindConfig, 'links' | 'default_link'> & { remote?: string; channel?: number }) {
+  const legacy = config.remote && config.remote !== '0x000000'
+    ? [{ src_address: config.remote, channel: config.channel ?? 0 }]
+    : []
+  const links = config.links ?? legacy
+  return {
+    links,
+    default_link: config.default_link ?? (config.links === undefined && legacy.length ? 0 : null),
+    pairings: links.map(link => ({ remote: link.src_address, channel: link.channel })),
+  }
+}
+
 function blindToDevice(b: BlindConfig): Device {
   return makeDevice({
     ...coverCommandBytes(b),
     address: b.address, type: 'cover', updated_at: b.updated_at || null, enabled: b.enabled,
-    name: b.name, channel: b.channel, remote: b.remote, pairings: makePairings(b.remote, b.channel),
+    name: b.name, channel: b.channel, remote: b.remote, ...coverRoutes(b),
     open_ms: b.open_ms, close_ms: b.close_ms, supports_tilt: b.supports_tilt,
     movement_mode: b.movement_mode ?? 'standard',
     tilt_mode: b.tilt_mode ?? 'preset',
@@ -211,8 +227,6 @@ export function setDevices(data: ConfigData) {
     next.set(b.address, {
       ...existing,
       ...device,
-      remote: existing?.remote || device.remote,
-      channel: existing?.remote ? existing.channel : device.channel,
       pairings: mergePairings(existing?.pairings, device.pairings),
       lastStatus: device.lastStatus ?? existing?.lastStatus ?? null,
     })
@@ -236,7 +250,9 @@ export function setDevices(data: ConfigData) {
     }
   }
   for (const b of data.blinds) {
-    if (!next.has(b.remote)) next.set(b.remote, makeDevice({ address: b.remote, type: 'remote' }))
+    for (const { src_address: address } of coverRoutes(b).links) {
+      if (!next.has(address)) next.set(address, makeDevice({ address, type: 'remote' }))
+    }
   }
   for (const l of data.lights) {
     if (!next.has(l.remote)) next.set(l.remote, makeDevice({ address: l.remote, type: 'remote' }))
@@ -280,8 +296,6 @@ export function addRfPacket(pkt: RfPacketWithTimestamp) {
       } else if (target.type !== 'remote') {
         mut().set(address, {
           ...target,
-          remote: target.remote || pkt.src,
-          channel: target.remote ? target.channel : pkt.channel,
           pairings: mergePairings(target.pairings, pairing),
         })
       }
@@ -333,7 +347,9 @@ export function onDeviceUpserted(data: DeviceUpsertedData) {
     name: data.name ?? '',
     channel: data.channel ?? 0,
     remote: data.remote ?? '',
-    pairings: makePairings(data.remote, data.channel),
+    ...(data.device_type === 'cover'
+      ? coverRoutes(data)
+      : { pairings: makePairings(data.remote, data.channel) }),
     open_ms: data.open_ms ?? 0,
     close_ms: data.close_ms ?? 0,
     supports_tilt: data.supports_tilt ?? false,
@@ -348,9 +364,8 @@ export function onDeviceUpserted(data: DeviceUpsertedData) {
     pairings: mergePairings(existing?.pairings, device.pairings),
   })
 
-  // Ensure remote entry exists for non-remote devices
-  if (data.device_type !== 'remote' && data.remote && !next.has(data.remote)) {
-    next.set(data.remote, makeDevice({ address: data.remote, type: 'remote' }))
+  for (const { remote: address } of device.pairings) {
+    if (!next.has(address)) next.set(address, makeDevice({ address, type: 'remote' }))
   }
 
   devices.value = next

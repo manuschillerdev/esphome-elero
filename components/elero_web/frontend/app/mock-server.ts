@@ -45,7 +45,41 @@ seed({ device_type: 'remote', dst_address: '0x17a753', name: 'Fernbedienung 1' }
 seed({ device_type: 'remote', dst_address: '0x28b864', name: 'Fernbedienung 2' })
 groups.set('grp_terrasse_k8x2p1', { id: 'grp_terrasse_k8x2p1', name: 'Terrasse', device_ids: ['0x313238', '0x413238'] })
 
+function selectedLink(config: DeviceSnapshot) {
+  if (config.device_type === 'cover') return config.links?.[config.default_link ?? -1]
+  if (config.src_address) return { src_address: config.src_address, channel: config.channel ?? 0 }
+}
+
+function coverRoutes(input: DeviceSnapshot, snapshotVersion: number, previous?: DeviceSnapshot) {
+  if (snapshotVersion >= 3) {
+    if (!input.links || input.default_link === undefined) throw new Error('Invalid cover links or default_link')
+    const links = input.links.map(link => ({ src_address: address(link.src_address), channel: link.channel }))
+    const pairs = new Set(links.map(link => `${link.src_address}:${link.channel}`))
+    if (pairs.size !== links.length) throw new Error('Cover links must be different')
+    if (input.default_link !== null && (!Number.isInteger(input.default_link) || input.default_link < 0 || input.default_link >= links.length))
+      throw new Error('Invalid default_link index')
+    return { links, default_link: input.default_link }
+  }
+  const links = [...(previous?.links ?? [])]
+  let default_link = previous?.default_link ?? null
+  if (input.src_address && input.src_address !== '0x000000') {
+    const link = { src_address: address(input.src_address), channel: input.channel ?? 0 }
+    let index = links.findIndex(item => item.src_address === link.src_address && item.channel === link.channel)
+    if (index < 0) {
+      if (links.length === 255) throw new Error('Cover links array is full')
+      index = links.length
+      links.push(link)
+    }
+    default_link = index
+  }
+  return { links, default_link }
+}
+
 function seed(config: DeviceSnapshot): Device {
+  if (config.device_type === 'cover' && !config.links) {
+    const { src_address: _source, channel: _channel, ...rest } = config
+    config = { ...rest, ...coverRoutes(config, 2) }
+  }
   const device: Device = { config: { enabled: true, ...config }, value: config.device_type === 'cover' ? 0.5 : 0,
     state: config.device_type === 'cover' ? 'stopped' : config.device_type === 'light' ? 'light_off' : 'unknown',
     source: 'unknown', lastSeen: 0, rssi: -70, updatedAt: 1 }
@@ -59,11 +93,9 @@ function address(value: string): string {
 function validateDevice(input: DeviceSnapshot): DeviceSnapshot {
   const config = { ...input, dst_address: address(input.dst_address) }
   if (config.name && Buffer.byteLength(config.name) > 23) throw new Error('Device name exceeds 23 bytes')
-  if (config.device_type !== 'remote') {
-    config.src_address = address(config.src_address ?? '0x000001')
-    config.channel ??= 1
-    if (!Number.isInteger(config.channel) || config.channel < 1 || config.channel > 255) throw new Error('Channel must be 1..255')
-  }
+  if (config.channel !== undefined && (!Number.isInteger(config.channel) || config.channel < 0 || config.channel > 255))
+    throw new Error('Channel must be 0..255')
+  if (config.device_type === 'light' && config.src_address) config.src_address = address(config.src_address)
   for (const key of ['open_duration_ms', 'close_duration_ms', 'dim_duration_ms'] as const) {
     const value = config[key]
     if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 0xffffffff)) throw new Error(`Invalid ${key}`)
@@ -78,9 +110,10 @@ function configEvent(device: Device): DeviceUpsertedData {
   const c = device.config
   const common = { address: c.dst_address, device_type: c.device_type, name: c.name ?? '', updated_at: device.updatedAt }
   if (c.device_type === 'remote') return common
-  const rf = { ...common, channel: c.channel ?? 1, remote: c.src_address ?? '0x000001', enabled: c.enabled ?? true }
+  const route = selectedLink(c)
+  const rf = { ...common, channel: route?.channel ?? 0, remote: route?.src_address ?? '', enabled: c.enabled ?? true }
   if (c.device_type === 'light') return { ...rf, dim_ms: c.dim_duration_ms ?? 0 }
-  return { ...rf, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
+  return { ...rf, links: c.links, default_link: c.default_link, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
     supports_tilt: c.supports_tilt ?? false, movement_mode: c.movement_mode ?? 'standard', tilt_mode: c.tilt_mode ?? 'preset', ...Object.fromEntries(Object.keys(defaults).map(key => [key, c[key as keyof DeviceSnapshot] ?? defaults[key as keyof typeof defaults]])) }
 }
 function isReceiverEvent(state: RfStateName) {
@@ -102,7 +135,7 @@ function snapshot(device: Device): StateChangedData {
 function groupState(group: GroupConfig): GroupStateData {
   const members = group.device_ids.map(id => devices.get(id))
   const first = members[0]
-  const available = members.every(d => d && d.config.device_type !== 'remote' && d.config.enabled !== false && d.config.device_type === first?.config.device_type)
+  const available = members.every(d => d && selectedLink(d.config) && d.config.enabled !== false && d.config.device_type === first?.config.device_type)
   const opening = members.some(d => d?.config.device_type === 'cover' && d.motion && d.motion.target > d.value)
   const closing = members.some(d => d?.config.device_type === 'cover' && d.motion && d.motion.target < d.value)
   return { id: group.id, available, device_type: first?.config.device_type ?? 'cover',
@@ -150,8 +183,9 @@ function publish() {
 }
 function rf(device: Device, command = '0x00', transmitting = false, overrides: Partial<RfData> = {}) {
   const c = device.config
-  const data: RfData = { t: now(), src: transmitting ? c.src_address ?? '0x000001' : c.dst_address,
-    dst: transmitting ? c.dst_address : c.src_address ?? '0x000001', channel: c.channel ?? 1,
+  const route = selectedLink(c)
+  const data: RfData = { t: now(), src: transmitting ? route?.src_address ?? '0x000001' : c.dst_address,
+    dst: transmitting ? c.dst_address : route?.src_address ?? '0x000001', channel: route?.channel ?? 0,
     type: transmitting ? '0x44' : '0xca', type2: transmitting ? '0x10' : '0x00', command,
     state: transmitting ? '0x00' : hex(rfStatusNames.indexOf(device.state)), cnt: counter = (counter % 255) + 1,
     rssi: device.rssi, hop: transmitting ? '0x00' : c.hop ?? '0x0a', raw: '', ...overrides }
@@ -208,6 +242,7 @@ function act(device: Device, action: DeviceAction, source: Device['source'] = 'h
   actionAllowed(device, action)
   settle(device)
   if (emitCommand) {
+    if (device.config.device_type === 'cover' && !selectedLink(device.config)) throw new Error('Select a default remote for this cover')
     const byte = commandByte(device, action)
     const fullTravel = device.config.device_type === 'cover' && ['0x21', '0x41'].includes(byte)
     const targeted = device.config.device_type === 'cover' && (fullTravel || action === 'stop' || action === 'check')
@@ -239,13 +274,17 @@ function find(value: string, type?: DeviceType): Device {
   if (!d || (type && d.config.device_type !== type)) throw new Error('Unknown device')
   return d
 }
-function upsert(input: DeviceSnapshot, preserveCommands = false): boolean {
-  const c = validateDevice(input)
+function upsert(input: DeviceSnapshot, snapshotVersion?: number): boolean {
+  let c = validateDevice(input)
   const existing = devices.get(c.dst_address)
   if (existing && existing.config.device_type !== c.device_type) throw new Error('Address already belongs to a different device type')
   if (!existing && devices.size >= 48) throw new Error('No free device slot')
-  if (preserveCommands && existing?.config.device_type === 'cover') {
-    for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) c[key] ??= existing.config[key]
+  if (c.device_type === 'cover') {
+    if (snapshotVersion === undefined && existing?.config.device_type === 'cover') {
+      for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) c[key] ??= existing.config[key]
+    }
+    const { src_address: _source, channel: _channel, ...rest } = c
+    c = { ...rest, ...coverRoutes(c, snapshotVersion ?? 2, snapshotVersion === undefined ? existing?.config : undefined) }
   }
   const d = existing ?? seed(c)
   d.config = { enabled: true, ...c }
@@ -260,9 +299,6 @@ function upsertGroup(input: GroupConfig): boolean {
   if (!group.device_ids.length || group.device_ids.length > 48 || new Set(group.device_ids).size !== group.device_ids.length) throw new Error('Invalid group members')
   const members = group.device_ids.map(id => find(id))
   if (members.some(d => d.config.device_type === 'remote' || d.config.device_type !== members[0].config.device_type)) throw new Error('Group members must be all covers or all lights')
-  const perRemote = new Map<string, number>()
-  for (const d of members) { const src = d.config.src_address!; perRemote.set(src, (perRemote.get(src) ?? 0) + 1) }
-  if ([...perRemote.values()].some(count => count > 31)) throw new Error('Too many members for one remote')
   const exists = groups.has(group.id)
   if (!exists && groups.size >= 16) throw new Error('No free group slot')
   groups.set(group.id, group); broadcast('group_upserted', group); publish()
@@ -273,7 +309,7 @@ function removeGroup(id: string) {
   publishedGroups.delete(id); broadcast('group_removed', { id })
 }
 function backup(): ConfigSnapshot {
-  return { snapshot_version: 2, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
+  return { snapshot_version: 3, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
     hub: { name_override: nameOverride }, devices: [...devices.values()].map(d => ({ ...d.config })),
     groups: [...groups.values()].map(g => ({ ...g, device_ids: [...g.device_ids] })) }
 }
@@ -285,14 +321,14 @@ function hubName(name: string): boolean {
   return changed
 }
 function restore(s: ConfigSnapshot): ImportResult {
-  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > 2) throw new Error('Unsupported snapshot_version')
+  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > 3) throw new Error('Unsupported snapshot_version')
   const result: ImportResult = { added: 0, updated: 0, skipped: 0, groups_added: 0, groups_updated: 0, groups_skipped: 0, hub_applied: false, errors: [] }
   if (s.hub.name_override !== undefined) result.hub_applied = hubName(s.hub.name_override)
   s.devices.forEach((d, index) => {
-    try { result[upsert(d) ? 'updated' : 'added']++ }
+    try { result[upsert(d, s.snapshot_version) ? 'updated' : 'added']++ }
     catch (error) { result.skipped++; result.errors.push({ index, msg: String(error instanceof Error ? error.message : error) }) }
   })
-  s.groups.forEach((g, index) => {
+  s.groups?.forEach((g, index) => {
     try { result[upsertGroup(g) ? 'groups_updated' : 'groups_added']++ }
     catch (error) { result.groups_skipped++; result.errors.push({ index, msg: String(error instanceof Error ? error.message : error) }) }
   })
@@ -331,7 +367,7 @@ function handle(ws: WebSocket, m: ClientMessage) {
       }
       break
     }
-    case 'upsert_device': { const { type: _, ...d } = m; upsert(d, true); break }
+    case 'upsert_device': { const { type: _, ...d } = m; upsert(d); break }
     case 'remove_device': {
       const d = find(m.dst_address, m.device_type)
       devices.delete(d.config.dst_address)
@@ -353,7 +389,8 @@ function handle(ws: WebSocket, m: ClientMessage) {
       for (const d of members) actionAllowed(d, m.action)
       const buckets = new Map<string, Device[]>()
       for (const d of members) {
-        const src = d.config.src_address!
+        const src = selectedLink(d.config)?.src_address
+        if (!src) throw new Error('Select a default remote for this cover')
         const bucket = buckets.get(src) ?? []
         bucket.push(d); buckets.set(src, bucket)
       }

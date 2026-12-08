@@ -201,6 +201,7 @@ class CommandSender : public TxClient {
   State state() const { return this->state_; }
   bool is_busy() const { return this->state_ != State::IDLE || !this->command_queue_.empty(); }
   bool has_pending_commands() const { return !this->command_queue_.empty(); }
+  bool has_pending_stop() const { return !this->command_queue_.empty() && this->command_queue_.front().priority; }
   size_t queue_size() const { return this->command_queue_.size(); }
   EleroCommand &command() { return this->command_; }
   const EleroCommand &command() const { return this->command_; }
@@ -217,7 +218,7 @@ class CommandSender : public TxClient {
     const size_t dest_size = channels.empty() ? (selector ? 1 : packet::ADDR_SIZE) : channels.size();
     if (dest_size > packet::MAX_VARIABLE_BYTES ||
         settings.trailing_length > packet::MAX_VARIABLE_BYTES - dest_size) return false;
-    QueueEntry entry{settings, packets};
+    QueueEntry entry{settings, packets, priority};
     auto &cmd = entry.command;
     cmd.counter = 0;  // Assigned at transmission time, shared by all repetitions.
     cmd.payload[4] = cmd_byte;
@@ -306,6 +307,7 @@ class CommandSender : public TxClient {
   struct QueueEntry {
     EleroCommand command;
     uint8_t packets;
+    bool priority;
     bool operator==(const QueueEntry &) const = default;
   };
 

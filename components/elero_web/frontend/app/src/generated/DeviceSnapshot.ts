@@ -1,10 +1,13 @@
 import {DeviceType} from './DeviceType';
+import {ControlLink} from './ControlLink';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
 /**
  * One device. Mirrors `NvsDeviceConfig` fields. Address fields are
  * hex strings (e.g., "0xa831e5"); the import handler accepts both
  * hex strings and decimal integers for backward compatibility.
+ * Version 3 covers contain links and default_link. Earlier cover entries
+ * use src_address and channel.
  */
 interface DeviceSnapshot {
   /**
@@ -16,12 +19,17 @@ interface DeviceSnapshot {
    */
   'dst_address': string;
   /**
-   * Source/remote address (covers and lights only).
+   * Transmitter address for lights and for covers in versions 1 and 2.
    * @example 0xb42f01
    */
   'src_address'?: string;
+  'links'?: ControlLink[];
   /**
-   * RF channel (covers and lights only).
+   * Index in links. Null if the cover has no default route.
+   */
+  'default_link'?: number | null;
+  /**
+   * Transmitter channel for lights and for covers in versions 1 and 2.
    * @example 5
    */
   'channel'?: number;

@@ -37,11 +37,12 @@ as you like.
 
 | Block | Contents |
 |---|---|
-| `snapshot_version` | Envelope format version (currently `1`). |
+| `snapshot_version` | Envelope format version (currently `3`). |
 | `exported_at` | `millis()` since the source device booted (informational only). |
 | `exporter` | Source `device` name + component `version` string. |
 | `hub.name_override` | Persisted hub display name override. **Omitted** when no override is set, so the imported snapshot won't shadow the YAML default. |
-| `devices[]` | Every active, *persisted* device (`updated_at != 0`). Auto-discovered remotes you haven't saved yet are excluded — they're recreated on the new hub the next time their physical remote transmits. |
+| `devices[]` | All saved devices. Each cover entry includes all of its links and the selected default. The hub discovers unsaved remotes again when they transmit. |
+| `groups[]` | All saved groups. |
 
 ### What's NOT included
 
@@ -68,8 +69,7 @@ Behavior:
   existing slot's RF state and Published cache are preserved; only the config
   fields change.
 - **New device** → claim a free NVS slot.
-- **No free slot** → that entry is skipped, counted in `skipped`, and reported
-  in the per-entry `errors[]` array (visible in the device console log).
+- **Save failure** → the entry counts as `skipped`. See the import result for the reason.
 - **Hub override** present → applied via the same path as the in-UI rename.
 
 Adapters react automatically:
@@ -86,7 +86,7 @@ Adapters react automatically:
 
 ```json
 {
-  "snapshot_version": 1,
+  "snapshot_version": 3,
   "exported_at": 1715000000000,
   "exporter": { "device": "elero-gateway", "version": "0.10.0" },
   "hub": { "name_override": "Living Room Hub" },
@@ -94,8 +94,11 @@ Adapters react automatically:
     {
       "device_type": "cover",
       "dst_address": "0xa831e5",
-      "src_address": "0xf0d008",
-      "channel": 4,
+      "links": [
+        { "src_address": "0xf0d008", "channel": 4 },
+        { "src_address": "0x17a753", "channel": 0 }
+      ],
+      "default_link": 1,
       "name": "Living Room",
       "enabled": true,
       "open_duration_ms": 25000,
@@ -108,7 +111,8 @@ Adapters react automatically:
       "msg_type": "0x6a",
       "type2": "0x00"
     }
-  ]
+  ],
+  "groups": []
 }
 ```
 
@@ -118,14 +122,17 @@ TypeScript types are codegenerated from there into `src/generated/`.
 
 ### Versioning
 
-`snapshot_version` is bumped only on **breaking** schema changes. Additive
-fields (new optional keys) do **not** bump the version — older firmware will
-ignore unknown keys. The import handler rejects any version it doesn't
-recognise rather than silently misinterpreting fields.
+Version 3 saves all links for a cover. `default_link` gives the index of the selected link. The first index is `0`. Set it to `null` for a cover with no default. A command sent to that cover requires a default. A light uses `src_address` and `channel`.
 
-If you need to import an old backup into newer firmware: that always works
-(the format is forward-compatible by design). If you need to import a *newer*
-backup into older firmware: update the firmware first.
+New firmware reads versions 1 and 2. A cover with a transmitter address in one of these files gets one link and selects it as the default. Channel zero is valid. An import replaces the saved links for each cover in the backup.
+
+### Upgrading and downgrading
+
+An in-place upgrade can read the existing saved devices, settings, and routes. The gateway keeps the original device records in flash and saves later changes in the new format.
+
+Older firmware reads the original device records. It shows the devices and device settings from before the upgrade. Devices added in the new version are absent. A device deleted in the new version can appear again. Older firmware uses the earlier route and cannot read a version 3 backup. Saved group changes and hub name changes use their existing storage format.
+
+Keep a version 1 or 2 backup if you plan to use older firmware. If you upgrade again with the same flash contents, the new firmware uses the records or deletion markers that it saved during the earlier upgrade. For slots without these records, it reads the old firmware's most recent data.
 
 ### Hand-editing
 
@@ -168,16 +175,14 @@ The file you uploaded doesn't match the snapshot envelope schema (missing
 *before* sending anything to the device — re-export the backup or re-run the
 migration script to generate a valid file.
 
-### "Unsupported snapshot_version N (expected 1)"
+### "Unsupported snapshot_version"
 
 You're trying to import a backup made by a newer firmware than what's running.
 Update the firmware on the target device, then retry.
 
-### "No free slot"
+### "Failed to save device"
 
-You hit `MAX_DEVICES = 48`. Remove unused devices in the UI (or in the JSON
-before importing), then retry. The summary's `errors[]` list which entries
-were skipped.
+Check the gateway log for a storage error. The gateway can save up to 48 devices.
 
 ### "Import not supported in native mode" (MQTT-style error)
 
