@@ -145,6 +145,17 @@ MQTT cover state is retained for Home Assistant restarts and discovery updates.
 Changing a saved cover's capabilities republishes its known state immediately;
 an unobserved cover waits for an RF report instead of publishing a guessed position.
 
+## Virtual handset
+
+Save an enabled remote in the Elero web UI. Save a cover or light that uses its
+address and channel. Open the remote's device page in Home Assistant. Select a
+channel, then press a button. A channel can control more than one receiver.
+The selection resets when the gateway restarts. The **Last channel heard**
+sensor shows the channel from the latest received remote packet.
+
+Home Assistant automations can send the remote address, channel, and action in
+one request. [Virtual handset configuration](docs/CONFIGURATION.md#virtual-handset)
+
 ## Documentation
 
 - [Configuration Reference](docs/CONFIGURATION.md) -- full parameter tables for all modes

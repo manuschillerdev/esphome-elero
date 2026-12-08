@@ -18,6 +18,7 @@
 #include "light_sm.h"
 #include "poll_timer.h"
 #include "command_sender.h"
+#include <optional>
 #include <variant>
 
 namespace esphome::elero {
@@ -84,6 +85,7 @@ struct LightDevice {
 };
 
 struct RemoteDevice {
+    std::optional<uint8_t> handset_channel;  ///< Session selection, independent of received packets.
     uint8_t  last_command{0};
     uint32_t last_target{0};
     uint8_t  last_channel{0};

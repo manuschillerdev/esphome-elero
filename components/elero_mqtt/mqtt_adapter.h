@@ -49,6 +49,8 @@ class MqttAdapter : public OutputAdapter {
     void on_device_removed(const Device &dev) override;
     void on_state_changed(const Device &dev, uint16_t changes) override;
     void on_config_changed(const Device &dev) override;
+    void on_handset_routes_changed() override;
+    void on_handset_channel_changed(const Device &dev) override;
     void on_rf_packet(const RfPacketInfo &pkt) override {}  // MQTT doesn't forward raw RF
     void on_group_upserted(const NvsGroupConfig &group) override;
     void on_group_removed(const char *id) override;
@@ -71,6 +73,9 @@ class MqttAdapter : public OutputAdapter {
     // ── Remote helpers ──
     void publish_remote_discovery_(const Device &dev);
     void publish_remote_state_(const Device &dev);
+    void publish_handset_discovery_(const Device &dev);
+    void subscribe_handset_commands_(const Device &dev);
+    void remove_handset_discovery_(uint32_t addr);
 
     // ── Group helpers ──
     bool group_type_(const NvsGroupConfig &group, DeviceType *type) const;
@@ -104,7 +109,7 @@ class MqttAdapter : public OutputAdapter {
     enum class CleanupState : uint8_t { IDLE, COLLECTING, DONE };
     static constexpr uint32_t STALE_COLLECT_DELAY_MS = 500;
     static constexpr const char *DISCOVERY_DOMAINS[] = {
-        "cover", "light", "sensor", "binary_sensor", "button"
+        "cover", "light", "sensor", "binary_sensor", "button", "select"
     };
     static constexpr size_t DISCOVERY_DOMAIN_COUNT = sizeof(DISCOVERY_DOMAINS) / sizeof(DISCOVERY_DOMAINS[0]);
     CleanupState cleanup_state_{CleanupState::IDLE};

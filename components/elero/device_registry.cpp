@@ -38,11 +38,14 @@ bool DeviceRegistry::enqueue_check_(Device &dev, const char *context) {
 }
 
 void DeviceRegistry::cancel_pending_commands_(Device &dev) {
-    // A pending group can be owned by any member's sender.
+    cancel_pending_commands_(dev.config.src_address, dev.config.channel, dev.config.dst_address);
+}
+
+void DeviceRegistry::cancel_pending_commands_(uint32_t transmitter, uint8_t channel, uint32_t receiver) {
+    // A pending group or handset press can be owned by another receiver's sender.
     for (auto &other : slots_) {
         if (other.active) {
-            other.sender.cancel_target(dev.config.src_address, dev.config.channel,
-                                       dev.config.dst_address);
+            other.sender.cancel_target(transmitter, channel, receiver);
         }
     }
 }
@@ -200,6 +203,7 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config) {
         if (existing->rf.last_seen_ms != 0) {
             notify_state_changed_(*existing, millis(), true);
         }
+        if (!existing->is_remote()) notify_handset_routes_changed_();
         ESP_LOGI(TAG, "Updated %s '%s' at 0x%06" PRIx32,
                  device_type_str(config.type), config.name, config.dst_address);
         return existing;
@@ -218,6 +222,7 @@ Device *DeviceRegistry::upsert(const NvsDeviceConfig &config) {
     persist(*slot);
     notify_added_(*slot);
     notify_state_changed_(*slot, millis());
+    if (!slot->is_remote()) notify_handset_routes_changed_();
     ESP_LOGI(TAG, "Added %s '%s' at 0x%06" PRIx32 " (slot %zu)",
              device_type_str(config.type), config.name,
              config.dst_address, slot_index(*slot));
@@ -240,6 +245,7 @@ bool DeviceRegistry::remove(uint32_t address, DeviceType type) {
     }
 
     deactivate_device(*dev);
+    if (type != DeviceType::REMOTE) notify_handset_routes_changed_();
     prune_device_from_groups_(address);
     return true;
 }
@@ -373,23 +379,32 @@ bool DeviceRegistry::command_cover_tilt(uint32_t address, float target) {
     return command_cover_tilt(*dev);
 }
 
+static void apply_cover_step(Device &dev, uint32_t now) {
+    auto &cover = std::get<CoverDevice>(dev.logic);
+    cover.last_motion_command_us = esp_timer_get_time();
+    cover.target_position = cover_sm::NO_TARGET;
+    cover.poll.on_command_queued(now);
+}
+
 bool DeviceRegistry::step_cover(Device &dev, bool up) {
     if (!dev.active || !dev.is_cover()) return false;
     // Explicit steps bypass movement mode and command overrides. Both phases
     // use channel addressing; no angle or lift position is inferred from a pulse.
     if (!dev.sender.enqueue_short_press(up ? packet::command::UP : packet::command::DOWN)) return false;
+    apply_cover_step(dev, millis());
+    return true;
+}
+
+static void apply_cover_stop(Device &dev, uint32_t now) {
     auto &cover = std::get<CoverDevice>(dev.logic);
     cover.last_motion_command_us = esp_timer_get_time();
+    cover.state = cover_sm::on_command(cover.state, packet::command::STOP, now, cover_context(dev.config));
     cover.target_position = cover_sm::NO_TARGET;
-    cover.poll.on_command_queued(millis());
-    return true;
 }
 
 bool DeviceRegistry::command_cover(Device &dev, uint8_t cmd_byte) {
     if (!dev.is_cover()) return false;
 
-    auto &cover = std::get<CoverDevice>(dev.logic);
-    auto ctx = cover_context(dev.config);
     uint32_t now = millis();
 
     if (cmd_byte == packet::command::CHECK) {
@@ -402,9 +417,7 @@ bool DeviceRegistry::command_cover(Device &dev, uint8_t cmd_byte) {
                                 packet::msg_type::COMMAND,
                                 "command_cover(stop)")) return false;
         (void) enqueue_check_(dev, "command_cover(stop)");
-        cover.last_motion_command_us = esp_timer_get_time();
-        cover.state = cover_sm::on_command(cover.state, cmd_byte, now, ctx);
-        cover.target_position = cover_sm::NO_TARGET;
+        apply_cover_stop(dev, now);
     } else {
         return queue_cover_movement_(dev, cmd_byte, cover_sm::NO_TARGET, now);
     }
@@ -457,12 +470,19 @@ bool DeviceRegistry::command_cover_tilt(Device &dev) {
     return command_cover_action(dev, action::TILT);
 }
 
+static void apply_light_command(Device &dev, uint8_t command, uint32_t now) {
+    auto &light = std::get<LightDevice>(dev.logic);
+    if (command == packet::command::DOWN) {
+        light.state = light_sm::on_turn_off(light.state);
+    } else if (command == packet::command::UP) {
+        light.state = light_sm::on_turn_on(light.state, now, light_context(dev.config));
+    }
+}
+
 bool DeviceRegistry::command_light(Device &dev, uint8_t cmd_byte) {
     if (!dev.is_light() || cmd_byte == packet::command::FULL_UP ||
         cmd_byte == packet::command::FULL_DOWN) return false;
 
-    auto &light = std::get<LightDevice>(dev.logic);
-    auto ctx = light_context(dev.config);
     uint32_t now = millis();
 
     if (cmd_byte == packet::command::CHECK) {
@@ -474,12 +494,7 @@ bool DeviceRegistry::command_light(Device &dev, uint8_t cmd_byte) {
     }
     if (!enqueue_or_warn_(dev, cmd_byte, packet::button::PACKETS,
                           packet::msg_type::BUTTON, "command_light")) return false;
-    if (cmd_byte == packet::command::DOWN) {
-        light.state = light_sm::on_turn_off(light.state);
-    } else if (cmd_byte == packet::command::UP) {
-        light.state = light_sm::on_turn_on(light.state, now, ctx);
-    }
-
+    apply_light_command(dev, cmd_byte, now);
     notify_state_changed_(dev, now);
     return true;
 }
@@ -525,6 +540,175 @@ void DeviceRegistry::set_light_brightness(Device &dev, float brightness) {
     }
 
     notify_state_changed_(dev, now);
+}
+
+Device *DeviceRegistry::find_handset_(uint32_t transmitter) {
+    auto *remote = find(transmitter, DeviceType::REMOTE);
+    if (remote != nullptr && remote->config.is_enabled() && remote->config.updated_at != 0) return remote;
+    return nullptr;
+}
+
+std::vector<uint8_t> DeviceRegistry::handset_channels(uint32_t transmitter) const {
+    std::vector<uint8_t> channels;
+    for_each_handset_receiver_(slots_, transmitter, [&](const Device &, uint8_t channel) {
+        if (std::find(channels.begin(), channels.end(), channel) == channels.end()) channels.push_back(channel);
+    });
+    std::sort(channels.begin(), channels.end());
+    return channels;
+}
+
+std::optional<uint8_t> DeviceRegistry::handset_channel(uint32_t transmitter) {
+    const auto *remote = find_handset_(transmitter);
+    return remote != nullptr ? std::get<RemoteDevice>(remote->logic).handset_channel : std::nullopt;
+}
+
+bool DeviceRegistry::select_handset_channel(uint32_t transmitter, std::optional<uint8_t> channel) {
+    auto *remote = find_handset_(transmitter);
+    if (remote == nullptr) return false;
+    if (channel.has_value()) {
+        const auto channels = handset_channels(transmitter);
+        if (!std::binary_search(channels.begin(), channels.end(), *channel)) return false;
+    }
+    auto &selected = std::get<RemoteDevice>(remote->logic).handset_channel;
+    if (selected == channel) return true;
+    selected = channel;
+    for (auto *adapter : adapters_) adapter->on_handset_channel_changed(*remote);
+    return true;
+}
+
+void DeviceRegistry::notify_handset_routes_changed_() {
+    for_each_active(DeviceType::REMOTE, [&](const Device &dev) {
+        const uint32_t transmitter = dev.config.dst_address;
+        if (const auto selected = handset_channel(transmitter); selected.has_value()) {
+            const auto channels = handset_channels(transmitter);
+            if (!std::binary_search(channels.begin(), channels.end(), *selected)) {
+                select_handset_channel(transmitter, std::nullopt);
+            }
+        }
+    });
+    for (auto *adapter : adapters_) adapter->on_handset_routes_changed();
+}
+
+struct DeviceRegistry::HandsetPlan {
+    struct Target {
+        Device *device;
+        uint8_t command;
+    };
+    std::array<Target, MAX_DEVICES> targets{};
+    size_t count{0};
+    bool selector{false};
+};
+
+static bool handset_receiver_matches(const Device &dev, HandsetReceiver receiver) {
+    switch (receiver) {
+        case HandsetReceiver::COVER: return dev.is_cover();
+        case HandsetReceiver::LIGHT: return dev.is_light();
+        case HandsetReceiver::DIMMABLE_LIGHT: return dev.is_light() && dev.config.dim_duration_ms != 0;
+        case HandsetReceiver::ANY: return true;
+    }
+    return false;
+}
+
+DeviceRegistry::HandsetPlan DeviceRegistry::plan_handset_(uint32_t transmitter, uint8_t channel,
+                                                         const HandsetAction &action) {
+    HandsetPlan plan;
+    size_t linked_count = 0;
+    size_t selector_count = 0;
+    bool selectors_match = true;
+    for_each_handset_receiver_(slots_, transmitter, [&](Device &dev, uint8_t linked_channel) {
+        if (linked_channel != channel) return;
+        ++linked_count;
+        if (!handset_receiver_matches(dev, action.receiver)) return;
+        const uint8_t command = action.short_press ? action.command : dev.config.wire_command(action.command);
+        const bool targeted = action.command == packet::command::CHECK ||
+            (dev.is_cover() && action.command == packet::command::STOP) ||
+            (!action.short_press && dev.config.wire_packet_type(action.command, packet::msg_type::BUTTON) ==
+                                       packet::msg_type::COMMAND);
+        if (!targeted) {
+            ++selector_count;
+            if (plan.count != 0 && plan.targets[0].command != command) selectors_match = false;
+        }
+        plan.targets[plan.count++] = {&dev, command};
+    });
+    if (selector_count != 0) {
+        // A selector reaches the entire channel. All known receivers must use
+        // the same selector command before we can send it once for the channel.
+        if (selector_count != linked_count || !selectors_match) plan.count = 0;
+        plan.selector = true;
+    }
+    return plan;
+}
+
+bool DeviceRegistry::handset_supports_action(uint32_t transmitter, std::span<const uint8_t> channels,
+                                            const HandsetAction &action) {
+    return std::any_of(channels.begin(), channels.end(), [&](uint8_t channel) {
+        return plan_handset_(transmitter, channel, action).count != 0;
+    });
+}
+
+void DeviceRegistry::apply_handset_command_(Device &dev, uint32_t transmitter, uint8_t channel,
+                                            const HandsetAction &action, uint32_t now) {
+    if (dev.is_cover()) {
+        auto &cover = std::get<CoverDevice>(dev.logic);
+        if (action.command == packet::command::CHECK) {
+            cover.poll.on_poll_queued(now);
+            return;
+        }
+        if (action.short_press) {
+            apply_cover_step(dev, now);
+            return;
+        }
+        const auto check = packet::command::CHECK;
+        (void) dev.sender.enqueue_on_route(transmitter, channel, dev.config.wire_command(check),
+                                           packet::limits::CHECK_PACKETS, packet::msg_type::COMMAND);
+        if (action.command == packet::command::STOP) {
+            apply_cover_stop(dev, now);
+        } else {
+            apply_cover_movement(dev, action.command, cover_sm::NO_TARGET, now);
+        }
+    } else if (action.receiver == HandsetReceiver::LIGHT) {
+        apply_light_command(dev, action.command, now);
+    }
+    notify_state_changed_(dev, now);
+}
+
+bool DeviceRegistry::command_handset(uint32_t transmitter, std::optional<uint8_t> channel, std::string_view action_id) {
+    auto *remote = find_handset_(transmitter);
+    if (remote == nullptr) return false;
+    if (!channel.has_value()) channel = std::get<RemoteDevice>(remote->logic).handset_channel;
+    if (!channel.has_value()) return false;
+    const auto action = std::find_if(ELERO_HANDSET_ACTIONS.begin(), ELERO_HANDSET_ACTIONS.end(),
+                                     [action_id](const HandsetAction &entry) { return entry.id == action_id; });
+    if (action == ELERO_HANDSET_ACTIONS.end()) return false;
+    const auto plan = plan_handset_(transmitter, *channel, *action);
+    if (plan.count == 0) return false;
+
+    const bool stop = action->command == packet::command::STOP;
+    if (stop || action_id == action::OFF) {
+        for (size_t i = 0; i < plan.count; ++i) {
+            cancel_pending_commands_(transmitter, *channel, plan.targets[i].device->config.dst_address);
+        }
+    }
+    const uint32_t now = millis();
+    const uint8_t packets = action->command == packet::command::CHECK ? packet::limits::CHECK_PACKETS
+                                                                    : packet::button::PACKETS;
+    const auto enqueue = [&](const HandsetPlan::Target &target, uint8_t type) {
+        auto &sender = target.device->sender;
+        if (action->short_press) return sender.enqueue_short_press_on_route(transmitter, *channel, target.command);
+        return sender.enqueue_on_route(transmitter, *channel, target.command, packets, type, stop);
+    };
+    if (plan.selector && !enqueue(plan.targets[0], packet::msg_type::BUTTON)) return false;
+
+    bool accepted = true;
+    for (size_t i = 0; i < plan.count; ++i) {
+        const auto &target = plan.targets[i];
+        if (plan.selector || enqueue(target, packet::msg_type::COMMAND)) {
+            apply_handset_command_(*target.device, transmitter, *channel, *action, now);
+        } else {
+            accepted = false;
+        }
+    }
+    return accepted;
 }
 
 bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t cmd_byte) {
@@ -599,13 +783,7 @@ bool DeviceRegistry::command_group(Device *const *devices, size_t count, uint8_t
         if (devices[i]->is_cover()) {
             apply_cover_movement(*devices[i], cmd_byte, cover_sm::NO_TARGET, now);
         } else if (devices[i]->is_light()) {
-            auto &light = std::get<LightDevice>(devices[i]->logic);
-            auto ctx = light_context(devices[i]->config);
-            if (cmd_byte == packet::command::DOWN) {
-                light.state = light_sm::on_turn_off(light.state);
-            } else if (cmd_byte == packet::command::UP) {
-                light.state = light_sm::on_turn_on(light.state, now, ctx);
-            }
+            apply_light_command(*devices[i], cmd_byte, now);
         }
         notify_state_changed_(*devices[i], now);
     }

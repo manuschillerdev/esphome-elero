@@ -15,6 +15,9 @@
 #ifdef ELERO_RSSI_CLASS
 #include "native_diagnostics.h"
 #endif
+#ifdef ELERO_NATIVE_HANDSET
+#include "native_handset.h"
+#endif
 #include "../elero/device_type.h"
 #include "../elero/esp_cover_shell.h"
 #include "../elero/esp_light_shell.h"
@@ -121,6 +124,12 @@ class NvsAdapter : public Component, public OutputAdapter {
   void loop() override {}
   void on_device_added(const Device &) override {}
   void on_device_removed(const Device &) override {}
+#ifdef ELERO_NATIVE_HANDSET
+  void on_handset_channel_changed(const Device &dev) override {
+    auto *handset = handsets_[registry_->slot_index(dev)].get();
+    if (handset != nullptr) handset->sync_channel(dev);
+  }
+#endif
   void on_group_state_changed(const NvsGroupConfig &group, const GroupStateSnapshot &state) override {
     for (auto *shell : group_shells_) {
       if (shell != nullptr && shell->id() == group.id) shell->sync_and_publish(state);
@@ -134,6 +143,9 @@ class NvsAdapter : public Component, public OutputAdapter {
 #ifdef ELERO_RSSI_CLASS
     if (diagnostics_[idx] != nullptr) diagnostics_[idx]->publish(dev, changes);
 #endif
+#ifdef ELERO_NATIVE_HANDSET
+    if (handsets_[idx] != nullptr) handsets_[idx]->publish(dev, changes);
+#endif
     if (dev.is_cover() && cover_shells_[idx] != nullptr) {
       cover_shells_[idx]->sync_and_publish(changes);
     } else if (dev.is_light() && light_shells_[idx] != nullptr) {
@@ -144,6 +156,9 @@ class NvsAdapter : public Component, public OutputAdapter {
   void setup() override {
     if (!registry_) return;
 
+#ifdef ELERO_NATIVE_HANDSET
+    handset_service_.setup(*registry_);
+#endif
     size_t covers = 0, lights = 0;
     for (size_t i = 0; i < DeviceRegistry::max_devices(); ++i) {
       auto *dev = registry_->slot(i);
@@ -160,6 +175,11 @@ class NvsAdapter : public Component, public OutputAdapter {
       } else if (dev->is_light()) {
         create_light_(dev, i);
         ++lights;
+#ifdef ELERO_NATIVE_HANDSET
+      } else if (dev->is_remote() && dev->config.updated_at != 0) {
+        handsets_[i] = std::make_unique<NativeHandset>(*registry_, dev->config.dst_address, names_[i],
+                                                       device_id_(dev->config));
+#endif
       }
     }
 
@@ -251,6 +271,10 @@ class NvsAdapter : public Component, public OutputAdapter {
 
 #ifdef ELERO_RSSI_CLASS
   std::array<NativeDiagnostics *, DeviceRegistry::MAX_DEVICES> diagnostics_{};
+#endif
+#ifdef ELERO_NATIVE_HANDSET
+  NativeHandsetService handset_service_;
+  std::array<std::unique_ptr<NativeHandset>, DeviceRegistry::MAX_DEVICES> handsets_{};
 #endif
   DeviceRegistry *registry_{nullptr};
   std::array<EspCoverShell *, DeviceRegistry::MAX_DEVICES> cover_shells_{};

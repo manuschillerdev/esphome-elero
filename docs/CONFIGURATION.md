@@ -413,7 +413,7 @@ elero_nvs:
 No configuration parameters — including the component enables it.
 
 Notes:
-- At boot, the hub registers enabled covers, lights, and saved groups.
+- At boot, the hub registers enabled covers, lights, remotes, and saved groups.
   Each saved device has a signal-strength sensor. Covers and lights have
   a state sensor and a fault sensor. A remote shows its last command,
   channel, and destination.
@@ -421,6 +421,58 @@ Notes:
   with the same normalized name show their address in the entity name.
 - ESPHome can't add entities after the initial API connection — adding/removing devices via the UI requires a reboot to surface the change to HA. The UI prompts for this automatically.
 - The hub supports up to 48 saved devices and 16 saved groups.
+
+### Virtual handset
+
+In the Elero web UI, save an enabled remote. Save the covers or lights that
+use the remote address and their channel numbers. In native API mode, restart
+the gateway after you change the saved devices or channels.
+
+Open the remote's device page in Home Assistant. Set **Channel**, then press
+a button. Selecting a channel sends no radio command. A press uses the channel
+you selected at the time of the press. The gateway clears the selection when
+it restarts or when the selected channel is removed from the configuration.
+**Last channel heard** shows the channel from a received remote packet. In
+native API mode, the existing last-command and RSSI sensors stay on the gateway
+page.
+
+The device page shows buttons for actions available on its saved channels.
+**Check status** is a diagnostic button. An action can operate all receivers on
+its channel. A shared channel can use a channel command when all known receivers
+use the same radio command for that action. If the receiver types or command
+settings conflict, the gateway rejects that action on the channel. Actions that
+use receiver addresses, such as **Full up** and **Check status**, address the
+applicable receivers individually.
+
+For automation, use one of the requests below. The requests specify their own
+channel. The device page's channel selection stays the same.
+
+Native API action for a node named `elero-gateway`:
+
+```yaml
+action: esphome.elero_gateway_elero_handset_press
+data:
+  remote: 0xf0d008
+  channel: 4
+  action: full_up
+```
+
+MQTT action with the default topic prefix:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: elero/remote/f0d008/set
+  payload: '{"channel":4,"action":"full_up"}'
+  retain: false
+```
+
+| Receivers | Action values |
+|---|---|
+| Cover | `up`, `down`, `step_up`, `step_down`, `full_up`, `full_down`, `tilt`, `int` |
+| Light | `on`, `off` |
+| Dimmable light | `dim_up`, `dim_down` |
+| Cover and light | `stop`, `check` |
 
 ---
 

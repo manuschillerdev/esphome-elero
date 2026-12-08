@@ -148,6 +148,7 @@ void MqttAdapter::on_device_added(const Device &dev) {
         subscribe_light_commands_(dev);
     } else if (dev.is_remote()) {
         publish_remote_discovery_(dev);
+        subscribe_handset_commands_(dev);
     }
     // Initial state publish happens via notify_state_changed_ (called by registry after add)
     publish_gateway_state_();
@@ -191,6 +192,7 @@ void MqttAdapter::remove_all_discovery_(const Device &dev) {
         ctx_.remove_discovery(ha_discovery::SENSOR, ctx_.object_id(DeviceType::LIGHT, addr, "state"));
         ctx_.remove_discovery(ha_discovery::BINARY_SENSOR, ctx_.object_id(DeviceType::LIGHT, addr, "problem"));
     } else if (dev.is_remote()) {
+        remove_handset_discovery_(addr);
         ctx_.remove_discovery(ha_discovery::SENSOR, ctx_.object_id(DeviceType::REMOTE, addr));
     }
 
@@ -237,6 +239,7 @@ void MqttAdapter::on_config_changed(const Device &dev) {
         subscribe_light_commands_(dev);
     } else if (dev.is_remote()) {
         publish_remote_discovery_(dev);
+        subscribe_handset_commands_(dev);
     }
 }
 
@@ -694,13 +697,129 @@ void MqttAdapter::publish_remote_discovery_(const Device &dev) {
     });
     ctx_.publish_discovery(ha_discovery::SENSOR, oid, payload);
 
+    publish_handset_discovery_(dev);
     ESP_LOGD(TAG, "Published remote discovery for 0x%06" PRIx32, addr);
+}
+
+void MqttAdapter::publish_handset_discovery_(const Device &dev) {
+    constexpr auto type = DeviceType::REMOTE;
+    const uint32_t addr = dev.config.dst_address;
+    const auto channels = registry_->handset_channels(addr);
+    const auto add_device = [&](JsonObject root) {
+        root["has_entity_name"] = true;
+        ctx_.add_availability(root);
+        ctx_.add_child_device_block(root["device"].to<JsonObject>(), type, addr, dev.config.name);
+    };
+    const auto channel_id = ctx_.object_id(type, addr, "channel");
+    const auto channel_payload = json::build_json([&](JsonObject root) {
+        root["name"] = "Channel";
+        root["unique_id"] = channel_id;
+        root["state_topic"] = ctx_.topic(type, addr, mqtt_topic::HANDSET_CHANNEL);
+        root["command_topic"] = ctx_.topic(type, addr, mqtt_topic::SET_HANDSET_CHANNEL);
+        auto options = root["options"].to<JsonArray>();
+        options.add(ELERO_HANDSET_NO_CHANNEL);
+        for (auto channel : channels) options.add(std::to_string(channel));
+        add_device(root);
+    });
+    ctx_.publish_discovery(ha_discovery::SELECT, channel_id, channel_payload);
+    on_handset_channel_changed(dev);
+
+    const auto seen_id = ctx_.object_id(type, addr, "last_channel");
+    const auto seen_payload = json::build_json([&](JsonObject root) {
+        root["name"] = "Last channel heard";
+        root["unique_id"] = seen_id;
+        root["entity_category"] = "diagnostic";
+        root["state_topic"] = ctx_.topic(type, addr, mqtt_topic::STATE);
+        root["value_template"] = "{{ value_json.last_channel }}";
+        add_device(root);
+    });
+    ctx_.publish_discovery(ha_discovery::SENSOR, seen_id, seen_payload);
+
+    for (const auto &action : ELERO_HANDSET_ACTIONS) {
+        const auto id = ctx_.object_id(type, addr, action.id);
+        if (!registry_->handset_supports_action(addr, channels, action)) {
+            ctx_.remove_discovery(ha_discovery::BUTTON, id);
+            continue;
+        }
+        const auto payload = json::build_json([&](JsonObject root) {
+            root["name"] = action.name;
+            root["unique_id"] = id;
+            root["command_topic"] = ctx_.topic(type, addr, mqtt_topic::HANDSET_PRESS);
+            root["payload_press"] = action.id;
+            if (action.command == packet::command::CHECK) root["entity_category"] = "diagnostic";
+            add_device(root);
+        });
+        ctx_.publish_discovery(ha_discovery::BUTTON, id, payload);
+    }
+}
+
+void MqttAdapter::subscribe_handset_commands_(const Device &dev) {
+    constexpr auto type = DeviceType::REMOTE;
+    const uint32_t addr = dev.config.dst_address;
+    ctx_.subscribe(type, addr, mqtt_topic::SET_HANDSET_CHANNEL,
+        [this, addr](const char *, const char *payload) {
+            if (payload == nullptr) return;
+            const std::string_view value(payload);
+            if (value == ELERO_HANDSET_NO_CHANNEL) {
+                registry_->select_handset_channel(addr, std::nullopt);
+                return;
+            }
+            uint8_t channel;
+            const auto *end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, channel);
+            if (result.ec == std::errc{} && result.ptr == end) registry_->select_handset_channel(addr, channel);
+        });
+    ctx_.subscribe(type, addr, mqtt_topic::HANDSET_PRESS,
+        [this, addr](const char *, const char *payload) {
+            if (payload != nullptr && !registry_->command_handset(addr, std::nullopt, payload)) {
+                ESP_LOGW(TAG, "Handset press rejected on remote 0x%06" PRIx32, addr);
+            }
+        });
+    ctx_.subscribe(type, addr, mqtt_topic::SET, [this, addr](const char *, const char *payload) {
+        if (payload == nullptr) return;
+        const bool accepted = json::parse_json(payload, [&](JsonObject root) {
+            const auto channel = root["channel"];
+            const auto action = root["action"].as<JsonString>();
+            return channel.is<uint8_t>() && !action.isNull() &&
+                   registry_->command_handset(addr, channel.as<uint8_t>(), {action.c_str(), action.size()});
+        });
+        if (!accepted) ESP_LOGW(TAG, "Handset request rejected on remote 0x%06" PRIx32, addr);
+    });
+}
+
+void MqttAdapter::remove_handset_discovery_(uint32_t addr) {
+    constexpr auto type = DeviceType::REMOTE;
+    ctx_.unsubscribe(type, addr, mqtt_topic::SET_HANDSET_CHANNEL);
+    ctx_.unsubscribe(type, addr, mqtt_topic::HANDSET_PRESS);
+    ctx_.unsubscribe(type, addr, mqtt_topic::SET);
+    ctx_.publish(type, addr, mqtt_topic::HANDSET_CHANNEL, "", true);
+    ctx_.remove_discovery(ha_discovery::SELECT, ctx_.object_id(type, addr, "channel"));
+    ctx_.remove_discovery(ha_discovery::SENSOR, ctx_.object_id(type, addr, "last_channel"));
+    for (const auto &action : ELERO_HANDSET_ACTIONS) {
+        ctx_.remove_discovery(ha_discovery::BUTTON, ctx_.object_id(type, addr, action.id));
+    }
+}
+
+void MqttAdapter::on_handset_routes_changed() {
+    if (!ctx_.mqtt->is_connected()) return;
+    registry_->for_each_active(DeviceType::REMOTE, [&](const Device &dev) {
+        if (dev.config.is_enabled() && dev.config.updated_at != 0) publish_handset_discovery_(dev);
+    });
+}
+
+void MqttAdapter::on_handset_channel_changed(const Device &dev) {
+    if (!ctx_.mqtt->is_connected()) return;
+    const auto address = dev.config.dst_address;
+    const auto channel = registry_->handset_channel(address);
+    const auto value = channel.has_value() ? std::to_string(*channel) : ELERO_HANDSET_NO_CHANNEL;
+    ctx_.publish(DeviceType::REMOTE, address, mqtt_topic::HANDSET_CHANNEL, value, true);
 }
 
 void MqttAdapter::publish_remote_state_(const Device &dev) {
     if (!ctx_.mqtt->is_connected()) return;
 
     uint32_t addr = dev.config.dst_address;
+    if (dev.rf.last_seen_ms == 0) return;
     const auto &remote = std::get<RemoteDevice>(dev.logic);
 
     std::string payload = json::build_json([&](JsonObject root) {
@@ -927,8 +1046,9 @@ void MqttAdapter::start_stale_collection_() {
     // Subscribe to wildcard discovery topics to collect all retained messages
     for (size_t i = 0; i < DISCOVERY_DOMAIN_COUNT; ++i) {
         std::string topic = ctx_.discovery_prefix + "/" + DISCOVERY_DOMAINS[i] + "/+/config";
+        const bool handset_select = strcmp(DISCOVERY_DOMAINS[i], ha_discovery::SELECT) == 0;
         ctx_.mqtt->subscribe(topic.c_str(),
-            [this](const char *topic, const char *payload) {
+            [this, handset_select](const char *topic, const char *payload) {
                 if (cleanup_state_ != CleanupState::COLLECTING) return;
                 if (payload == nullptr || payload[0] == '\0') return;
 
@@ -941,8 +1061,9 @@ void MqttAdapter::start_stale_collection_() {
                     if (ids.isNull() || ids.size() == 0) return false;
                     const char *id = ids[0];
                     if (id == nullptr) return false;
-                    std::string ident = id;
-                    return ident == device_id || ident.rfind(device_id + "_", 0) == 0;
+                    const std::string_view ident = id;
+                    if (handset_select) return ident.starts_with(device_id + "_remote_");
+                    return ident == device_id || ident.starts_with(device_id + "_");
                 });
                 if (is_ours) {
                     collected_topics_.emplace_back(topic);
@@ -1024,6 +1145,15 @@ void MqttAdapter::collect_expected_topics_(std::vector<std::string> &out) const 
             out.push_back(ctx_.discovery_topic(ha_discovery::BINARY_SENSOR, ctx_.object_id(DeviceType::LIGHT, addr, "problem")));
         } else if (dev.is_remote()) {
             out.push_back(ctx_.discovery_topic(ha_discovery::SENSOR, ctx_.object_id(DeviceType::REMOTE, addr)));
+            out.push_back(ctx_.discovery_topic(ha_discovery::SENSOR, ctx_.object_id(DeviceType::REMOTE, addr, "last_channel")));
+            out.push_back(ctx_.discovery_topic(ha_discovery::SELECT, ctx_.object_id(DeviceType::REMOTE, addr, "channel")));
+            const auto channels = registry_->handset_channels(addr);
+            for (const auto &action : ELERO_HANDSET_ACTIONS) {
+                if (registry_->handset_supports_action(addr, channels, action)) {
+                    out.push_back(ctx_.discovery_topic(ha_discovery::BUTTON,
+                        ctx_.object_id(DeviceType::REMOTE, addr, action.id)));
+                }
+            }
         }
     });
 
@@ -1054,6 +1184,7 @@ void MqttAdapter::republish_all_() {
             subscribe_light_commands_(dev);
         } else if (dev.is_remote()) {
             publish_remote_discovery_(dev);
+            subscribe_handset_commands_(dev);
         }
     });
 

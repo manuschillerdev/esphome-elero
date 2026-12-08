@@ -133,53 +133,27 @@ class CommandSender : public TxClient {
                              uint8_t type = packet::msg_type::BUTTON,
                              std::span<const uint8_t> channels = {},
                              bool priority = false) {
-    const bool selector = packet::uses_one_byte_selector_envelope(type);
-    if (channels.empty() && selector && this->command_.type == type) {
-      if (this->command_.num_dests > packet::GROUP_MAX_DESTS) return false;
-      channels = {this->command_.frame_data, this->command_.num_dests};
-    }
-    if (!channels.empty() && !selector) return false;
-    const size_t dest_size = channels.empty() ? (selector ? 1 : packet::ADDR_SIZE) : channels.size();
-    if (dest_size > packet::MAX_VARIABLE_BYTES ||
-        this->command_.trailing_length > packet::MAX_VARIABLE_BYTES - dest_size) return false;
-    QueueEntry entry{this->command_, packets};
-    auto &cmd = entry.command;
-    cmd.counter = 0;  // Assigned at transmission time, shared by all repetitions.
-    cmd.payload[4] = cmd_byte;
-    cmd.type = type;
-    cmd.type2 = type == packet::msg_type::BUTTON ? packet::button::TYPE2 : packet::defaults::TYPE2;
-    cmd.hop = type == packet::msg_type::BUTTON ? packet::button::HOP : packet::defaults::HOP;
-    if (type == packet::msg_type::COMMAND &&
-        (cmd_byte == packet::command::FULL_UP || cmd_byte == packet::command::FULL_DOWN)) {
-      // Captured VarioCom long presses retain button header fields while
-      // switching from selector addressing to a 24-bit receiver address.
-      cmd.type2 = packet::button::TYPE2;
-      cmd.hop = packet::button::HOP;
-    }
-    cmd.num_dests = static_cast<uint8_t>(channels.size());
-    std::fill(std::begin(cmd.frame_data), std::end(cmd.frame_data) - cmd.trailing_length, 0);
-    std::copy(channels.begin(), channels.end(), cmd.frame_data);
-    set_button_header_(cmd);
-    if (!priority && !this->command_queue_.empty() && this->command_queue_.back() == entry) {
-      return true;
-    }
-    // One reserved slot lets STOP preempt a full movement queue. The registry
-    // cancels the previous STOP for this device before submitting another.
-    if (this->command_queue_.size() >= packet::limits::MAX_COMMAND_QUEUE + (priority ? 1u : 0u)) {
-      ESP_LOGW("elero.tx", "Command queue full, dropping cmd 0x%02x", cmd_byte);
-      return false;
-    }
-    if (priority) {
-      this->reset_attempt_();
-      this->command_queue_.push_front(entry);
-    } else {
-      this->command_queue_.push_back(entry);
-    }
+    return enqueue_(this->command_, cmd_byte, packets, type, channels, priority);
+  }
 
-    if (this->state_ == State::IDLE) {
-      this->state_ = State::WAIT_DELAY;
+  /// Capture an explicit handset route while retaining this receiver's TX settings.
+  [[nodiscard]] bool enqueue_on_route(uint32_t src, uint8_t channel, uint8_t command,
+                                      uint8_t packets, uint8_t type, bool priority = false) {
+    EleroCommand settings = this->command_;
+    settings.src_addr = src;
+    settings.channel = channel;
+    if (packet::uses_one_byte_selector_envelope(type)) {
+      return enqueue_(settings, command, packets, type, {&channel, 1}, priority);
     }
-    return true;
+    return enqueue_(settings, command, packets, type, {}, priority);
+  }
+
+  /// Reserve both phases before accepting an explicit handset short press.
+  [[nodiscard]] bool enqueue_short_press_on_route(uint32_t src, uint8_t channel, uint8_t command) {
+    if (this->command_queue_.size() > packet::limits::MAX_COMMAND_QUEUE - 2) return false;
+    return enqueue_on_route(src, channel, command, packet::button::PACKETS, packet::msg_type::BUTTON) &&
+           enqueue_on_route(src, channel, packet::button::RELEASE, packet::button::PACKETS,
+                            packet::msg_type::BUTTON);
   }
 
   /// Reserve both phases before accepting a short channel-button press.
@@ -232,6 +206,57 @@ class CommandSender : public TxClient {
   const EleroCommand &command() const { return this->command_; }
 
  private:
+  [[nodiscard]] bool enqueue_(const EleroCommand &settings, uint8_t cmd_byte, uint8_t packets,
+                             uint8_t type, std::span<const uint8_t> channels, bool priority) {
+    const bool selector = packet::uses_one_byte_selector_envelope(type);
+    if (channels.empty() && selector && settings.type == type) {
+      if (settings.num_dests > packet::GROUP_MAX_DESTS) return false;
+      channels = {settings.frame_data, settings.num_dests};
+    }
+    if (!channels.empty() && !selector) return false;
+    const size_t dest_size = channels.empty() ? (selector ? 1 : packet::ADDR_SIZE) : channels.size();
+    if (dest_size > packet::MAX_VARIABLE_BYTES ||
+        settings.trailing_length > packet::MAX_VARIABLE_BYTES - dest_size) return false;
+    QueueEntry entry{settings, packets};
+    auto &cmd = entry.command;
+    cmd.counter = 0;  // Assigned at transmission time, shared by all repetitions.
+    cmd.payload[4] = cmd_byte;
+    cmd.type = type;
+    cmd.type2 = type == packet::msg_type::BUTTON ? packet::button::TYPE2 : packet::defaults::TYPE2;
+    cmd.hop = type == packet::msg_type::BUTTON ? packet::button::HOP : packet::defaults::HOP;
+    if (type == packet::msg_type::COMMAND &&
+        (cmd_byte == packet::command::FULL_UP || cmd_byte == packet::command::FULL_DOWN)) {
+      // Captured VarioCom long presses retain button header fields while
+      // switching from selector addressing to a 24-bit receiver address.
+      cmd.type2 = packet::button::TYPE2;
+      cmd.hop = packet::button::HOP;
+    }
+    cmd.num_dests = static_cast<uint8_t>(channels.size());
+    std::fill(std::begin(cmd.frame_data), std::end(cmd.frame_data) - cmd.trailing_length, 0);
+    std::copy(channels.begin(), channels.end(), cmd.frame_data);
+    set_button_header_(cmd);
+    if (!priority && !this->command_queue_.empty() && this->command_queue_.back() == entry) {
+      return true;
+    }
+    // One reserved slot lets STOP preempt a full movement queue. The registry
+    // cancels the previous STOP for this device before submitting another.
+    if (this->command_queue_.size() >= packet::limits::MAX_COMMAND_QUEUE + (priority ? 1u : 0u)) {
+      ESP_LOGW("elero.tx", "Command queue full, dropping cmd 0x%02x", cmd_byte);
+      return false;
+    }
+    if (priority) {
+      this->reset_attempt_();
+      this->command_queue_.push_front(entry);
+    } else {
+      this->command_queue_.push_back(entry);
+    }
+
+    if (this->state_ == State::IDLE) {
+      this->state_ = State::WAIT_DELAY;
+    }
+    return true;
+  }
+
   // Ordinary button commands use canonical headers. Raw callers supply their own.
   static void set_button_header_(EleroCommand &cmd) {
     if (cmd.type != packet::msg_type::BUTTON && cmd.type != packet::msg_type::PROGRAM) return;

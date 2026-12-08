@@ -10,6 +10,7 @@
 #pragma once
 
 #include "device.h"
+#include "handset_actions.h"
 #include "nvs_hub_config.h"
 #include "output_adapter.h"
 #include "state_snapshot.h"
@@ -17,7 +18,10 @@
 #include "esphome/core/preferences.h"
 #include <array>
 #include <concepts>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace esphome::elero {
@@ -94,6 +98,17 @@ class DeviceRegistry {
     // ═════════════════════════════════════════════════════════════════════════
     // COMMAND DISPATCH
     // ═════════════════════════════════════════════════════════════════════════
+
+    /// Derive the channels and controls for a saved handset from its known receiver routes.
+    [[nodiscard]] std::vector<uint8_t> handset_channels(uint32_t transmitter) const;
+    [[nodiscard]] bool handset_supports_action(uint32_t transmitter, std::span<const uint8_t> channels,
+                                               const HandsetAction &action);
+    [[nodiscard]] std::optional<uint8_t> handset_channel(uint32_t transmitter);
+    bool select_handset_channel(uint32_t transmitter, std::optional<uint8_t> channel);
+
+    /// Accept an action on a saved route. A missing channel uses the current manual selection.
+    /// A failed admission can leave targeted commands already queued for other receivers.
+    bool command_handset(uint32_t transmitter, std::optional<uint8_t> channel, std::string_view action);
 
     /// Dispatch a command byte to a cover device (open/close/stop + FSM + enqueue + poll).
     /// Returns queue admission, not confirmation from the receiver.
@@ -232,6 +247,22 @@ class DeviceRegistry {
     bool set_hub_name_override(const std::string &name);
 
  private:
+    Device *find_handset_(uint32_t transmitter);
+    void notify_handset_routes_changed_();
+    template<typename Receiver, typename F>
+    static void for_each_handset_receiver_(Receiver &slots, uint32_t transmitter, F &&fn) {
+        for (auto &dev : slots) {
+            if (dev.active && !dev.is_remote() && dev.config.src_address == transmitter) {
+                fn(dev, dev.config.channel);
+            }
+        }
+    }
+    struct HandsetPlan;
+    HandsetPlan plan_handset_(uint32_t transmitter, uint8_t channel, const HandsetAction &action);
+    void cancel_pending_commands_(uint32_t transmitter, uint8_t channel, uint32_t receiver);
+    void apply_handset_command_(Device &dev, uint32_t transmitter, uint8_t channel,
+                                const HandsetAction &action, uint32_t now);
+
     /// Admission for entity commands; manual Device& commands remain separate.
     Device *find_entity_cover_(uint32_t address, bool allow_unpublished_stop = false);
     std::array<Device, MAX_DEVICES> slots_{};

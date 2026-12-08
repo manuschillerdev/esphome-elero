@@ -491,6 +491,61 @@ TEST_F(MqttCoverTest, ReconnectSkipsRemoteUntilSaved) {
     EXPECT_TRUE(broker_.retained.contains(topic));
 }
 
+TEST_F(MqttCoverTest, HandsetDiscoveryAndCommandsUseSavedChannels) {
+    const auto *cover = add_cover();
+    auto *light = add_light();
+    NvsDeviceConfig remote{};
+    remote.type = DeviceType::REMOTE;
+    remote.dst_address = cover->config.src_address;
+    remote.set_name("Handheld");
+    ASSERT_NE(registry_.upsert(remote), nullptr);
+
+    const char *legacy = "homeassistant/sensor/test-gateway_remote_f0d008/config";
+    const char *seen = "homeassistant/sensor/test-gateway_remote_f0d008_last_channel/config";
+    const char *selector = "homeassistant/select/test-gateway_remote_f0d008_channel/config";
+    const char *up = "homeassistant/button/test-gateway_remote_f0d008_up/config";
+    const char *dim = "homeassistant/button/test-gateway_remote_f0d008_dim_down/config";
+    const char *channel_state = "elero/remote/f0d008/channel";
+    EXPECT_TRUE(broker_.retained.contains(DISCOVERY_TOPIC));
+    EXPECT_TRUE(broker_.retained.contains(legacy));
+    EXPECT_TRUE(broker_.retained.contains(seen));
+    EXPECT_TRUE(broker_.retained.contains(up));
+    EXPECT_TRUE(broker_.retained.contains(dim));
+    JsonDocument doc;
+    ASSERT_FALSE(deserializeJson(doc, broker_.retained.at(selector)));
+    EXPECT_EQ(doc["device"]["identifiers"][0].as<std::string>(), "test-gateway_remote_f0d008");
+    EXPECT_EQ(doc["options"][1].as<std::string>(), "4");
+    EXPECT_EQ(doc["options"][2].as<std::string>(), "6");
+    EXPECT_EQ(broker_.retained.at(channel_state), "Select a channel");
+
+    broker_.deliver("elero/remote/f0d008/channel/set", "4");
+    EXPECT_EQ(broker_.retained.at(channel_state), "4");
+    EXPECT_FALSE(cover->sender.is_busy());
+    broker_.deliver("elero/remote/f0d008/set", R"({"channel":256,"action":"dim_down"})");
+    broker_.deliver("elero/remote/f0d008/set", R"({"channel":"6","action":"dim_down"})");
+    broker_.deliver("elero/remote/f0d008/set", R"({"channel":6,"action":"full_down"})");
+    EXPECT_FALSE(light->sender.is_busy());
+    broker_.deliver("elero/remote/f0d008/set", R"({"channel":6,"action":"dim_down"})");
+    const auto commands = drain_commands(*light);
+    ASSERT_EQ(commands.size(), 3);
+    EXPECT_EQ(commands[0].channel, 6);
+    EXPECT_EQ(commands[0].payload[4], 0x40);
+    EXPECT_EQ(broker_.retained.at(channel_state), "4");
+    EXPECT_FALSE(cover->sender.is_busy());
+
+    ASSERT_TRUE(registry_.remove(cover->config.dst_address, DeviceType::COVER));
+    EXPECT_EQ(broker_.retained.at(channel_state), "Select a channel");
+    EXPECT_FALSE(broker_.retained.contains(up));
+    EXPECT_TRUE(broker_.retained.contains(dim));
+    ASSERT_TRUE(registry_.remove(remote.dst_address, DeviceType::REMOTE));
+    EXPECT_FALSE(broker_.retained.contains(legacy));
+    EXPECT_FALSE(broker_.retained.contains(seen));
+    EXPECT_FALSE(broker_.retained.contains(selector));
+    EXPECT_FALSE(broker_.retained.contains(channel_state));
+    EXPECT_FALSE(broker_.subscriptions.contains("elero/remote/f0d008/press"));
+    EXPECT_FALSE(broker_.subscriptions.contains("elero/remote/f0d008/set"));
+}
+
 TEST_F(MqttCoverTest, NativeGroupLightRoutesCommandsAndReportsMemberStateWithoutAnEcho) {
     auto *lamp = add_light();
     const auto group = make_group_config("lamps", "Lamps", {lamp->config.dst_address});

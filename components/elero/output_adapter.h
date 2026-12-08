@@ -41,6 +41,9 @@ class OutputAdapter {
     /// @param changes Bitmask of state_change:: flags indicating which fields changed.
     virtual void on_state_changed(const Device &dev, uint16_t changes) = 0;
 
+    virtual void on_handset_routes_changed() {}
+    virtual void on_handset_channel_changed(const Device &dev) {}
+
     /// A device's config was updated (CRUD update, not state change).
     virtual void on_config_changed(const Device &dev) {}
 

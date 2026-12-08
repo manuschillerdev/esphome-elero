@@ -344,6 +344,96 @@ class DeviceRegistryTest : public ::testing::Test {
 
 #include "test_mqtt_cover.inc"
 
+TEST_F(DeviceRegistryTest, HandsetPressKeepsItsChannelAndSendsOneSharedShortPress) {
+    mock_time_.advance(1000);
+    registry_.init_preferences();
+    auto first = make_cover_config(0x100001);
+    auto second = make_cover_config(0x100002);
+    auto third = make_cover_config(0x100003);
+    third.channel = 7;
+    NvsDeviceConfig handset{};
+    handset.type = DeviceType::REMOTE;
+    handset.dst_address = first.src_address;
+    auto *remote = registry_.upsert(handset);
+    ASSERT_NE(remote, nullptr);
+    for (const auto &receiver : {first, second, third}) {
+        ASSERT_NE(registry_.upsert(receiver), nullptr);
+        registry_.on_rf_packet(make_status_pkt(receiver.dst_address, pkt::state::BOTTOM), mock_time_.millis());
+    }
+    EXPECT_EQ(registry_.handset_channels(handset.dst_address), (std::vector<uint8_t>{4, 7}));
+    EXPECT_FALSE(registry_.command_handset(handset.dst_address, std::nullopt, "up"));
+    ASSERT_TRUE(registry_.select_handset_channel(handset.dst_address, 4));
+    tick_registry();
+    EXPECT_TRUE(radio.commands.empty());
+
+    registry_.on_rf_packet(make_selector_pkt(handset.dst_address, 7, pkt::msg_type::BUTTON, pkt::command::DOWN),
+                           mock_time_.millis());
+    EXPECT_EQ(std::get<RemoteDevice>(remote->logic).last_channel, 7);
+    EXPECT_EQ(registry_.handset_channel(handset.dst_address), 4);
+    ASSERT_TRUE(registry_.command_handset(handset.dst_address, std::nullopt, "step_up"));
+    ASSERT_TRUE(registry_.select_handset_channel(handset.dst_address, 7));
+    for (int i = 0; i < 16; ++i) {
+        mock_time_.advance(pkt::button::INTER_PACKET_MS);
+        tick_registry();
+    }
+
+    ASSERT_EQ(radio.commands.size(), 6);
+    for (size_t i = 0; i < radio.commands.size(); ++i) {
+        const auto &command = radio.commands[i];
+        EXPECT_EQ(command.src_addr, handset.dst_address);
+        EXPECT_EQ(command.type, pkt::msg_type::BUTTON);
+        EXPECT_EQ(command.channel, 4);
+        ASSERT_EQ(command.num_dests, 1);
+        EXPECT_EQ(command.frame_data[0], 4);
+        EXPECT_EQ(command.payload[4], i < 3 ? 0x20 : 0x00);
+    }
+    EXPECT_EQ(registry_.handset_channel(handset.dst_address), 7);
+}
+
+TEST_F(DeviceRegistryTest, ExplicitHandsetCommandsUseKnownTargetsAndKeepManualSelection) {
+    mock_time_.advance(1000);
+    registry_.init_preferences();
+    auto first = make_cover_config(0x100001);
+    auto second = make_cover_config(0x100002);
+    auto third = make_cover_config(0x100003);
+    first.channel = second.channel = 0;
+    NvsDeviceConfig handset{};
+    handset.type = DeviceType::REMOTE;
+    handset.dst_address = first.src_address;
+    ASSERT_NE(registry_.upsert(handset), nullptr);
+    auto *first_dev = registry_.upsert(first);
+    auto *second_dev = registry_.upsert(second);
+    auto *third_dev = registry_.upsert(third);
+    ASSERT_NE(first_dev, nullptr);
+    ASSERT_NE(second_dev, nullptr);
+    ASSERT_NE(third_dev, nullptr);
+    ASSERT_TRUE(registry_.select_handset_channel(handset.dst_address, 4));
+    EXPECT_FALSE(registry_.command_handset(0x123456, 0, "full_down"));
+    EXPECT_FALSE(registry_.command_handset(handset.dst_address, 19, "full_down"));
+    EXPECT_FALSE(registry_.command_handset(handset.dst_address, 0, "program"));
+    EXPECT_FALSE(registry_.command_handset(handset.dst_address, 0, "on"));
+    EXPECT_FALSE(first_dev->sender.is_busy());
+    EXPECT_FALSE(second_dev->sender.is_busy());
+    EXPECT_FALSE(third_dev->sender.is_busy());
+
+    ASSERT_TRUE(registry_.command_handset(handset.dst_address, 0, "full_down"));
+    for (auto *receiver : {first_dev, second_dev}) {
+        const auto commands = drain_commands(*receiver);
+        ASSERT_EQ(commands.size(), pkt::button::PACKETS + pkt::limits::CHECK_PACKETS);
+        for (size_t i = 0; i < commands.size(); ++i) {
+            EXPECT_EQ(commands[i].src_addr, handset.dst_address);
+            EXPECT_EQ(commands[i].dst_addr, receiver->config.dst_address);
+            EXPECT_EQ(commands[i].type, pkt::msg_type::COMMAND);
+            EXPECT_EQ(commands[i].channel, 0);
+            EXPECT_EQ(commands[i].payload[4], i < pkt::button::PACKETS ? 0x41 : 0x00);
+        }
+    }
+    EXPECT_FALSE(third_dev->sender.is_busy());
+    EXPECT_EQ(registry_.handset_channel(handset.dst_address), 4);
+    ASSERT_TRUE(registry_.remove(third.dst_address, DeviceType::COVER));
+    EXPECT_EQ(registry_.handset_channel(handset.dst_address), std::nullopt);
+}
+
 TEST_F(DeviceRegistryTest, NativeBootMigratesLightSettingsOnlyWhenTheAddressHasNoRecord) {
     using esphome::light::LightStateRTCState;
     auto west = make_light_config(0x100001, "Porch West");

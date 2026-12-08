@@ -33,6 +33,9 @@ inline constexpr const char *ATTRIBUTES = "/attributes";
 inline constexpr const char *TILT_STATE = "/tilt_state";
 inline constexpr const char *STATUS = "/status";
 inline constexpr const char *SET = "/set";
+inline constexpr const char *HANDSET_CHANNEL = "/channel";
+inline constexpr const char *SET_HANDSET_CHANNEL = "/channel/set";
+inline constexpr const char *HANDSET_PRESS = "/press";
 inline constexpr const char *SET_POSITION = "/set_position";
 inline constexpr const char *TILT = "/tilt";
 inline constexpr const char *CONFIG = "/config";
@@ -50,6 +53,7 @@ inline constexpr const char *LIGHT = "light";
 inline constexpr const char *SENSOR = "sensor";
 inline constexpr const char *BINARY_SENSOR = "binary_sensor";
 inline constexpr const char *BUTTON = "button";
+inline constexpr const char *SELECT = "select";
 }  // namespace ha_discovery
 
 // ═══════════════════════════════════════════════════════════════════════════════

@@ -1,12 +1,15 @@
+from typing import cast
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
+from esphome.const import CONF_DEVICES, CONF_ESPHOME
 from esphome.core import CORE
 from esphome.core.entity_helpers import register_device_class, register_unit_of_measurement
 
 from ..elero import CONF_ELERO_ID, CONF_REGISTRY_ID, DeviceRegistry, OutputAdapter, elero_ns
 
 DEPENDENCIES = ["elero"]
-AUTO_LOAD = ["json", "cover", "light", "button", "binary_sensor", "sensor", "text_sensor"]
+AUTO_LOAD = ["json", "cover", "light", "button", "select", "binary_sensor", "sensor", "text_sensor"]
 CODEOWNERS = ["@manuschillerdev"]
 
 NvsAdapter = elero_ns.class_("NvsAdapter", cg.Component, OutputAdapter)
@@ -16,6 +19,7 @@ MAX_DEVICES = 48
 MAX_GROUPS = 16
 # Keep in sync with ELERO_COVER_ACTIONS; a C++ assertion checks the count.
 COVER_ACTION_BUTTON_COUNT = 4
+HANDSET_ACTION_BUTTON_COUNT = 14
 _LIGHT_SLOT_IDS = [f"light_slot_{i}_id" for i in range(MAX_DEVICES + MAX_GROUPS)]
 
 CONF_NVS_ADAPTER_ID = "nvs_adapter_id"
@@ -63,7 +67,28 @@ async def to_code(config):
             CORE.register_platform_component("binary_sensor", None)
             CORE.register_platform_component("cover", None)
             CORE.register_platform_component("light", None)
-        for _ in range(MAX_DEVICES * COVER_ACTION_BUTTON_COUNT):
+        button_capacity = COVER_ACTION_BUTTON_COUNT
+        if "api" in CORE.loaded_integrations:
+            cg.add_define("ELERO_NATIVE_HANDSET")
+            cg.add_define("ELERO_NATIVE_HANDSET_ACTION_COUNT", HANDSET_ACTION_BUTTON_COUNT)
+            cg.add_define("USE_SELECT")
+            cg.add_define("USE_DEVICES")
+            cg.add_define("USE_API_USER_DEFINED_ACTIONS")
+            cg.add_define("USE_API_CUSTOM_SERVICES")
+
+            # ESPHome has one fixed-capacity device list for YAML devices and handsets.
+            # Core codegen runs before this component and adds the YAML-only count.
+            for define in tuple(CORE.defines):
+                if define.name == "ESPHOME_DEVICE_COUNT":
+                    CORE.defines.remove(define)
+            yaml_devices = cast(dict[str, dict[str, list]], CORE.config)[CONF_ESPHOME][CONF_DEVICES]
+            cg.add_define("ESPHOME_DEVICE_COUNT", len(yaml_devices) + MAX_DEVICES)
+
+            button_capacity = HANDSET_ACTION_BUTTON_COUNT
+            for _ in range(MAX_DEVICES):
+                CORE.register_platform_component("select", None)
+                CORE.register_platform_component("sensor", None)
+        for _ in range(MAX_DEVICES * button_capacity):
             CORE.register_platform_component("button", None)
         for _ in range(MAX_GROUPS):
             CORE.register_platform_component("cover", None)
