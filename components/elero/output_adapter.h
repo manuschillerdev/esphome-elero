@@ -47,6 +47,9 @@ class OutputAdapter {
     /// A device's config was updated (CRUD update, not state change).
     virtual void on_config_changed(const Device &dev) {}
 
+    /// The saved links or default route changed.
+    virtual void on_control_routes_changed(const Device &dev) { on_config_changed(dev); }
+
     /// A raw RF packet was decoded (for web UI forwarding, logging, etc.).
     /// Not all adapters need this — default is no-op.
     virtual void on_rf_packet(const RfPacketInfo &pkt) {}

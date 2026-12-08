@@ -450,6 +450,20 @@ Notes:
 - ESPHome can't add entities after the initial API connection — adding/removing devices via the UI requires a reboot to surface the change to HA. The UI prompts for this automatically.
 - The hub supports up to 48 saved devices and 16 saved groups.
 
+### Default remote
+
+Open the cover's device page in Home Assistant. Set **Default remote** to the
+transmitter address and channel that the cover must use. The gateway saves the
+choice and uses it after a restart. If the save fails, the previous choice stays
+visible and the gateway logs a warning. A cover with no saved default shows
+**No default remote**. Select one of its saved links before you operate the cover.
+
+The native API puts the cover and its selector on a device page for that cover.
+Home Assistant 2025.7 or later can move the existing entity to the new page.
+Home Assistant reads options for native API selectors when it connects. Restart
+the gateway or reload its Home Assistant integration after you add or remove a
+link to refresh the options.
+
 ### Virtual handset
 
 In the Elero web UI, save an enabled remote. Save the covers or lights that

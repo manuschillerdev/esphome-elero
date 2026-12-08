@@ -2,7 +2,7 @@
 
 #include "esphome/core/defines.h"
 
-#ifdef ELERO_NATIVE_HANDSET
+#ifdef ELERO_NATIVE_DEVICES
 #include <algorithm>
 #include <memory>
 #include "../elero/device_registry.h"
@@ -141,4 +141,4 @@ class NativeHandsetService final : public api::CustomAPIDevice {
 
 }  // namespace esphome::elero
 
-#endif  // ELERO_NATIVE_HANDSET
+#endif  // ELERO_NATIVE_DEVICES

@@ -13,6 +13,7 @@
 #include "mqtt_adapter.h"
 #include "../elero/device.h"
 #include "../elero/cover_actions.h"
+#include "../elero/default_remote.h"
 #include "../elero/device_registry.h"
 #include "../elero/state_snapshot.h"  // state_change:: flags, Published types
 #include "../elero/elero_strings.h"
@@ -176,6 +177,9 @@ void MqttAdapter::remove_all_discovery_(const Device &dev) {
         ctx_.unsubscribe(DeviceType::COVER, addr, mqtt_topic::SET);
         ctx_.unsubscribe(DeviceType::COVER, addr, mqtt_topic::SET_POSITION);
         ctx_.unsubscribe(DeviceType::COVER, addr, mqtt_topic::TILT);
+        ctx_.unsubscribe(DeviceType::COVER, addr, mqtt_topic::SET_DEFAULT_REMOTE);
+        ctx_.publish(DeviceType::COVER, addr, mqtt_topic::DEFAULT_REMOTE, "", true);
+        ctx_.remove_discovery(ha_discovery::SELECT, ctx_.object_id(DeviceType::COVER, addr, ELERO_DEFAULT_REMOTE_ID));
 
         for (const auto &action : ELERO_COVER_ACTIONS) {
             ctx_.remove_discovery(ha_discovery::BUTTON, ctx_.object_id(DeviceType::COVER, addr, action.action));
@@ -215,15 +219,7 @@ void MqttAdapter::on_state_changed(const Device &dev, uint16_t changes) {
 
 void MqttAdapter::on_config_changed(const Device &dev) {
     if (!ctx_.mqtt->is_connected()) return;
-    registry_->for_each_group([&](const NvsGroupConfig &group) {
-        for (uint8_t i = 0; i < group.member_count; ++i) {
-            if (group.device_ids[i] == dev.config.dst_address) {
-                publish_group_discovery_(group);
-                subscribe_group_commands_(group);
-                break;
-            }
-        }
-    });
+    publish_member_groups_(dev.config.dst_address, true);
 
     if (!dev.config.is_enabled()) {
         // Device was disabled — unpublish its discovery
@@ -241,6 +237,14 @@ void MqttAdapter::on_config_changed(const Device &dev) {
         publish_remote_discovery_(dev);
         subscribe_handset_commands_(dev);
     }
+}
+
+void MqttAdapter::on_control_routes_changed(const Device &dev) {
+    if (!ctx_.mqtt->is_connected() || !dev.config.is_enabled()) return;
+    // Route edits can originate inside an MQTT callback. The MQTT client is
+    // iterating its subscriptions at that point, so publish without changing them.
+    publish_default_remote_discovery_(dev);
+    publish_member_groups_(dev.config.dst_address, false);
 }
 
 void MqttAdapter::on_group_upserted(const NvsGroupConfig &group) {
@@ -391,7 +395,50 @@ void MqttAdapter::publish_cover_discovery_(const Device &dev) {
         ctx_.publish_discovery(ha_discovery::BUTTON, button_oid, payload);
     }
 
+    publish_default_remote_discovery_(dev);
     ESP_LOGD(TAG, "Published cover discovery for 0x%06" PRIx32, addr);
+}
+
+void MqttAdapter::publish_default_remote_discovery_(const Device &dev) {
+    constexpr auto type = DeviceType::COVER;
+    const uint32_t addr = dev.config.dst_address;
+    const auto id = ctx_.object_id(type, addr, ELERO_DEFAULT_REMOTE_ID);
+    const auto payload = json::build_json([&](JsonObject root) {
+        root["name"] = ELERO_DEFAULT_REMOTE_NAME;
+        root["has_entity_name"] = true;
+        root["unique_id"] = id;
+        root["entity_category"] = "config";
+        root["state_topic"] = ctx_.topic(type, addr, mqtt_topic::DEFAULT_REMOTE);
+        root["command_topic"] = ctx_.topic(type, addr, mqtt_topic::SET_DEFAULT_REMOTE);
+        root["retain"] = false;
+        root["optimistic"] = false;
+        auto options = root["options"].to<JsonArray>();
+        if (!dev.default_control_link()) options.add(ELERO_NO_DEFAULT_REMOTE);
+        for (auto link : dev.control_routes.links()) options.add(control_link_label(link));
+        ctx_.add_availability(root);
+        ctx_.add_child_device_block(root["device"].to<JsonObject>(), type, addr, dev.config.name);
+    });
+    ctx_.publish_discovery(ha_discovery::SELECT, id, payload);
+    publish_default_remote_state_(dev);
+}
+
+void MqttAdapter::publish_default_remote_state_(const Device &dev) {
+    const auto selected = dev.default_control_link();
+    const auto value = selected ? control_link_label(*selected) : ELERO_NO_DEFAULT_REMOTE;
+    ctx_.publish(DeviceType::COVER, dev.config.dst_address, mqtt_topic::DEFAULT_REMOTE, value, true);
+}
+
+void MqttAdapter::subscribe_default_remote_(uint32_t address) {
+    ctx_.subscribe(DeviceType::COVER, address, mqtt_topic::SET_DEFAULT_REMOTE,
+                   [this, address](const char *, const char *payload) {
+        auto *cover = registry_->find(address, DeviceType::COVER);
+        if (cover == nullptr || !cover->config.is_enabled() || payload == nullptr) return;
+        const auto link = control_link_from_label(cover->control_routes.links(), payload);
+        if (!link || !registry_->select_control_link(*cover, *link)) {
+            ESP_LOGW(TAG, "Could not select the default remote for cover 0x%06" PRIx32, address);
+            publish_default_remote_state_(*cover);
+        }
+    });
 }
 
 void MqttAdapter::publish_cover_state_(const Device &dev, uint16_t changes) {
@@ -463,6 +510,7 @@ void MqttAdapter::clear_cover_state_(const Device &dev) {
 
 void MqttAdapter::subscribe_cover_commands_(const Device &dev) {
     uint32_t addr = dev.config.dst_address;
+    subscribe_default_remote_(addr);
 
     ctx_.subscribe(DeviceType::COVER, addr, mqtt_topic::SET,
         [this, addr](const char *, const char *payload) {
@@ -858,6 +906,18 @@ bool MqttAdapter::group_type_(const NvsGroupConfig &group, DeviceType *type) con
     return found && (derived == DeviceType::COVER || derived == DeviceType::LIGHT);
 }
 
+void MqttAdapter::publish_member_groups_(uint32_t address, bool refresh_subscriptions) {
+    registry_->for_each_group([&](const NvsGroupConfig &group) {
+        for (uint8_t i = 0; i < group.member_count; ++i) {
+            if (group.device_ids[i] == address) {
+                publish_group_discovery_(group);
+                if (refresh_subscriptions) subscribe_group_commands_(group);
+                break;
+            }
+        }
+    });
+}
+
 void MqttAdapter::publish_group_discovery_(const NvsGroupConfig &group) {
     DeviceType type = DeviceType::COVER;
     if (!group_type_(group, &type)) {
@@ -1046,9 +1106,9 @@ void MqttAdapter::start_stale_collection_() {
     // Subscribe to wildcard discovery topics to collect all retained messages
     for (size_t i = 0; i < DISCOVERY_DOMAIN_COUNT; ++i) {
         std::string topic = ctx_.discovery_prefix + "/" + DISCOVERY_DOMAINS[i] + "/+/config";
-        const bool handset_select = strcmp(DISCOVERY_DOMAINS[i], ha_discovery::SELECT) == 0;
+        const bool elero_select = strcmp(DISCOVERY_DOMAINS[i], ha_discovery::SELECT) == 0;
         ctx_.mqtt->subscribe(topic.c_str(),
-            [this, handset_select](const char *topic, const char *payload) {
+            [this, elero_select](const char *topic, const char *payload) {
                 if (cleanup_state_ != CleanupState::COLLECTING) return;
                 if (payload == nullptr || payload[0] == '\0') return;
 
@@ -1062,7 +1122,9 @@ void MqttAdapter::start_stale_collection_() {
                     const char *id = ids[0];
                     if (id == nullptr) return false;
                     const std::string_view ident = id;
-                    if (handset_select) return ident.starts_with(device_id + "_remote_");
+                    if (elero_select) {
+                        return ident.starts_with(device_id + "_remote_") || ident.starts_with(device_id + "_cover_");
+                    }
                     return ident == device_id || ident.starts_with(device_id + "_");
                 });
                 if (is_ours) {
@@ -1135,6 +1197,8 @@ void MqttAdapter::collect_expected_topics_(std::vector<std::string> &out) const 
                     ctx_.object_id(DeviceType::COVER, addr, action.action)));
             }
             out.push_back(ctx_.discovery_topic(ha_discovery::COVER, ctx_.object_id(DeviceType::COVER, addr)));
+            out.push_back(ctx_.discovery_topic(ha_discovery::SELECT,
+                ctx_.object_id(DeviceType::COVER, addr, ELERO_DEFAULT_REMOTE_ID)));
             out.push_back(ctx_.discovery_topic(ha_discovery::SENSOR, ctx_.object_id(DeviceType::COVER, addr, "rssi")));
             out.push_back(ctx_.discovery_topic(ha_discovery::SENSOR, ctx_.object_id(DeviceType::COVER, addr, "state")));
             out.push_back(ctx_.discovery_topic(ha_discovery::BINARY_SENSOR, ctx_.object_id(DeviceType::COVER, addr, "problem")));

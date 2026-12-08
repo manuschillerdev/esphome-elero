@@ -493,6 +493,62 @@ TEST_F(MqttCoverTest, ReconnectSkipsRemoteUntilSaved) {
     EXPECT_TRUE(broker_.retained.contains(topic));
 }
 
+TEST_F(MqttCoverTest, DefaultRemotePublishesSavedSelectionAndChangesExistingCoverCommands) {
+    registry_.set_nvs_enabled(true);
+    auto *cover = add_cover();
+    ASSERT_NE(cover, nullptr);
+    const auto address = cover->config.dst_address;
+    ASSERT_TRUE(registry_.add_control_link(*cover, ControlLink::from(0x123456, 0)));
+
+    const char *select = "homeassistant/select/test-gateway_cover_a831e5_default_remote/config";
+    const char *state = "elero/cover/a831e5/default_remote";
+    const char *set = "elero/cover/a831e5/default_remote/set";
+    const auto primary = discovery();
+    JsonDocument selector;
+    ASSERT_FALSE(deserializeJson(selector, broker_.retained.at(select)));
+    EXPECT_EQ(selector["device"]["identifiers"][0].as<std::string>(),
+              primary["device"]["identifiers"][0].as<std::string>());
+    EXPECT_EQ(selector["options"][1].as<std::string>(), "0x123456 / channel 0");
+    EXPECT_EQ(broker_.retained.at(state), "0xf0d008 / channel 4");
+
+    preferences_.fail_blob_commit = true;
+    broker_.deliver(set, "0x123456 / channel 0");
+    EXPECT_EQ(broker_.retained.at(state), "0xf0d008 / channel 4");
+    ASSERT_TRUE(cover->default_control_link().has_value());
+    EXPECT_EQ(cover->default_control_link()->transmitter(), 0xF0D008);
+    EXPECT_FALSE(cover->sender.is_busy());
+
+    preferences_.fail_blob_commit = false;
+    broker_.deliver(set, "0x123456 / channel 0");
+    EXPECT_EQ(broker_.retained.at(state), "0x123456 / channel 0");
+    EXPECT_FALSE(cover->sender.is_busy());
+    ASSERT_EQ(broker_.subscriptions.at(set).size(), 1);
+    EXPECT_EQ(discovery()["unique_id"].as<std::string>(), primary["unique_id"].as<std::string>());
+    broker_.deliver(SET_TOPIC, "stop");
+    const auto commands = drain_commands(*cover);
+    ASSERT_FALSE(commands.empty());
+    EXPECT_EQ(commands[0].dst_addr, address);
+    EXPECT_EQ(commands[0].src_addr, 0x123456);
+    EXPECT_EQ(commands[0].channel, 0);
+    EXPECT_EQ(commands[0].payload[4], 0x10);
+
+    DeviceRegistry rebooted;
+    rebooted.set_nvs_enabled(true);
+    rebooted.restore_all();
+    auto *restored = rebooted.find(address, DeviceType::COVER);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->default_control_link(), ControlLink::from(0x123456, 0));
+
+    ASSERT_TRUE(registry_.forget_control_link(*cover, ControlLink::from(0x123456, 0)));
+    EXPECT_EQ(broker_.retained.at(state), "No default remote");
+    ASSERT_FALSE(deserializeJson(selector, broker_.retained.at(select)));
+    EXPECT_EQ(selector["options"][0].as<std::string>(), "No default remote");
+    EXPECT_EQ(selector["options"][1].as<std::string>(), "0xf0d008 / channel 4");
+    broker_.deliver(set, "0x123456 / channel 0");
+    EXPECT_EQ(broker_.retained.at(state), "No default remote");
+    EXPECT_FALSE(cover->sender.is_busy());
+}
+
 TEST_F(MqttCoverTest, HandsetDiscoveryAndCommandsUseSavedChannels) {
     const auto *cover = add_cover();
     auto *light = add_light();

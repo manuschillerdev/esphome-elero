@@ -69,7 +69,7 @@ async def to_code(config):
             CORE.register_platform_component("light", None)
         button_capacity = COVER_ACTION_BUTTON_COUNT
         if "api" in CORE.loaded_integrations:
-            cg.add_define("ELERO_NATIVE_HANDSET")
+            cg.add_define("ELERO_NATIVE_DEVICES")
             cg.add_define("ELERO_NATIVE_HANDSET_ACTION_COUNT", HANDSET_ACTION_BUTTON_COUNT)
             cg.add_define("USE_SELECT")
             cg.add_define("USE_DEVICES")

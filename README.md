@@ -156,6 +156,10 @@ sensor shows the channel from the latest received remote packet.
 Home Assistant automations can send the remote address, channel, and action in
 one request. [Virtual handset configuration](docs/CONFIGURATION.md#virtual-handset)
 
+For a cover with more than one saved remote link, use **Default remote** on
+its Home Assistant device page. This selects the route for the cover's own
+controls. The gateway saves your choice. [Default remote configuration](docs/CONFIGURATION.md#default-remote)
+
 ## Documentation
 
 - [Configuration Reference](docs/CONFIGURATION.md) -- full parameter tables for all modes

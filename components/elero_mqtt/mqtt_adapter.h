@@ -49,6 +49,7 @@ class MqttAdapter : public OutputAdapter {
     void on_device_removed(const Device &dev) override;
     void on_state_changed(const Device &dev, uint16_t changes) override;
     void on_config_changed(const Device &dev) override;
+    void on_control_routes_changed(const Device &dev) override;
     void on_handset_routes_changed() override;
     void on_handset_channel_changed(const Device &dev) override;
     void on_rf_packet(const RfPacketInfo &pkt) override {}  // MQTT doesn't forward raw RF
@@ -63,6 +64,9 @@ class MqttAdapter : public OutputAdapter {
     void publish_cover_state_(const Device &dev, uint16_t changes);
     void clear_cover_state_(const Device &dev);
     void subscribe_cover_commands_(const Device &dev);
+    void publish_default_remote_discovery_(const Device &dev);
+    void publish_default_remote_state_(const Device &dev);
+    void subscribe_default_remote_(uint32_t address);
 
     // ── Light helpers ──
     void clear_light_state_(uint32_t address);
@@ -80,6 +84,7 @@ class MqttAdapter : public OutputAdapter {
     // ── Group helpers ──
     bool group_type_(const NvsGroupConfig &group, DeviceType *type) const;
     void publish_group_discovery_(const NvsGroupConfig &group);
+    void publish_member_groups_(uint32_t address, bool refresh_subscriptions);
     void publish_group_attributes_(const NvsGroupConfig &group);
     void subscribe_group_commands_(const NvsGroupConfig &group);
     void remove_group_discovery_(const char *id);
