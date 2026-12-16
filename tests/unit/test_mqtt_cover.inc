@@ -47,9 +47,11 @@ class MqttCoverTest : public DeviceRegistryTest {
     void SetUp() override {
         DeviceRegistryTest::SetUp();
         mock_time_.advance(1000);
+        registry_.set_nvs_enabled(true);
         registry_.init_preferences();
         registry_.add_adapter(&mqtt_);
         registry_.setup_adapters();
+        registry_.restore_all();
     }
 
     JsonDocument discovery() {

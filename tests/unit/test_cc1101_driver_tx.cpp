@@ -319,9 +319,8 @@ class OneRequest : public RfTransportPort {
     request.attempt = 19;
     return true;
   }
-  bool publish_completion(const TxResult &result) override {
+  void publish_completion(const TxResult &result) override {
     results.push_back(result);
-    return true;
   }
   void receive_frame(const uint8_t *, size_t) override {}
   bool taken{false};

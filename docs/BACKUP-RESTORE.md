@@ -37,7 +37,7 @@ as you like.
 
 | Block | Contents |
 |---|---|
-| `snapshot_version` | Envelope format version (currently `1`). |
+| `snapshot_version` | The hub writes version 3. It reads versions 1, 2 and 3. |
 | `exported_at` | `millis()` since the source device booted (informational only). |
 | `exporter` | Source `device` name + component `version` string. |
 | `hub.name_override` | Persisted hub display name override. **Omitted** when no override is set, so the imported snapshot won't shadow the YAML default. |
@@ -86,7 +86,7 @@ Adapters react automatically:
 
 ```json
 {
-  "snapshot_version": 1,
+  "snapshot_version": 3,
   "exported_at": 1715000000000,
   "exporter": { "device": "elero-gateway", "version": "0.10.0" },
   "hub": { "name_override": "Living Room Hub" },
@@ -96,6 +96,7 @@ Adapters react automatically:
       "dst_address": "0xa831e5",
       "src_address": "0xf0d008",
       "channel": 4,
+      "links": [{"src_address": "0xf0d008", "channel": 4}],
       "name": "Living Room",
       "enabled": true,
       "open_duration_ms": 25000,
@@ -108,7 +109,8 @@ Adapters react automatically:
       "msg_type": "0x6a",
       "type2": "0x00"
     }
-  ]
+  ],
+  "groups": []
 }
 ```
 
@@ -123,9 +125,11 @@ fields (new optional keys) do **not** bump the version — older firmware will
 ignore unknown keys. The import handler rejects any version it doesn't
 recognise rather than silently misinterpreting fields.
 
-If you need to import an old backup into newer firmware: that always works
-(the format is forward-compatible by design). If you need to import a *newer*
-backup into older firmware: update the firmware first.
+Every new backup lists all control links for each cover. Restore replaces the links for each cover in the file. An older backup with only a transmitter address and channel restores that single link.
+
+On the first boot after an upgrade, the hub copies each old device into the current format. A blind keeps its saved transmitter and channel as its first link and command route. The hub commits one device at a time. After an interruption, it resumes with the first missing record. Each subsequent save uses the current format.
+
+After a firmware downgrade, the old firmware sees the devices and routes saved before the upgrade. Keep the backup from the old firmware if you need to restore on that version. New backups require firmware that reads version 3.
 
 ### Hand-editing
 

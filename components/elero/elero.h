@@ -9,11 +9,14 @@
 #include "cc1101.h"
 #include "tx_client.h"
 #include "elero_packet.h"
+#include "rf_packet_info.h"
 #include "elero_strings.h"
 #include "device_type.h"
 #include "learn_in_manager.h"
 #include <string>
 #include <atomic>
+#include <type_traits>
+#include <variant>
 
 #ifdef USE_ESP32
 #include <freertos/FreeRTOS.h>
@@ -36,47 +39,6 @@ class Sensor;
 }
 #endif
 
-namespace elero {
-
-/// Decoded RF packet info for WebSocket broadcast
-struct RfPacketInfo {
-  static optional<RfPacketInfo> decode(const uint8_t *buf, size_t size);
-
-  uint32_t timestamp_ms;
-  int64_t decoded_at_us{0};  ///< esp_timer_get_time() when decode completed (us, for latency tracking)
-  uint32_t src;           ///< Source address (remote for commands, blind for status)
-  uint32_t dst;           ///< Destination address (blind for commands, remote for status)
-  bool raw_only{false};
-  uint8_t destination_bytes{0};  ///< Size of the validated list in raw.
-  uint8_t num_address_dests{0};
-  uint32_t dst_addrs[packet::ELERO_MAX_ADDRESS_DESTS]{};
-  uint8_t channel;
-  uint8_t type;           ///< Message type byte (0x6a=command, 0xca=status, etc.)
-  uint8_t type2;          ///< Secondary type byte
-  uint8_t command;        ///< Command byte (for command/selector packets)
-  uint8_t state;          ///< State byte (for status packets)
-  uint8_t cnt;            ///< Rolling counter value from packet
-  float rssi;
-  uint8_t lqi;            ///< Link Quality Indicator (0-127)
-  bool crc_ok;            ///< CRC status from CC1101 appended byte
-  uint8_t hop;
-  uint8_t payload[packet::COMMAND_BLOCK_SIZE];
-  uint8_t trailing_length{0};  ///< In raw, immediately before the two radio status bytes.
-  uint8_t raw_len;
-  uint8_t raw[CC1101_FIFO_LENGTH];
-
-  uint32_t backward_address() const { return packet::extract_addr(raw + packet::pkt_offset::BWD_ADDR); }
-  uint32_t forward_address() const { return packet::extract_addr(raw + packet::pkt_offset::FWD_ADDR); }
-
-  /// Valid after successful layout decoding.
-  const uint8_t *encoded_block() const {
-    return raw + packet::pkt_offset::FIRST_DEST + destination_bytes + packet::PREFIX_SIZE;
-  }
-};
-
-// String conversion declarations (elero_state_to_string, etc.) are in elero_strings.h
-
-}  // namespace elero
 }  // namespace esphome
 
 // Both receive structures carry the same decoded command block.
@@ -85,6 +47,9 @@ static_assert(sizeof(esphome::elero::RfPacketInfo::payload) == sizeof(esphome::e
 
 namespace esphome {
 namespace elero {
+
+using RfEvent = std::variant<TxResult, RfPacketInfo>;
+static_assert(std::is_trivially_copyable_v<RfEvent>);  // FreeRTOS queues copy their items by value.
 
 class Elero : public Component, private RfTransportPort {
  public:
@@ -116,9 +81,16 @@ class Elero : public Component, private RfTransportPort {
                                       std::span<const uint8_t> trailing = {});
 
   // Learn-in / provisioning primitives.
-  [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request) {
-    return learn_in_.start(request);
-  }
+  // The hub owns admission rules (saved-link, removal confirmation) so all
+  // adapters get identical decisions; adapters only parse transport syntax.
+  [[nodiscard]] bool start_learn_in(const LearnInStartRequest &request);
+  /// The hub's own gateway identity (MAC-derived). Pairing operates under it.
+  [[nodiscard]] uint32_t default_remote_address() const;
+  /// Route a device command: saved devices always go through the registry
+  /// (like MQTT and the native API); unknown addresses take the raw bench path.
+  [[nodiscard]] bool dispatch_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
+                                      uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2,
+                                      uint8_t hop);
   [[nodiscard]] bool confirm_learn_in_up() { return learn_in_.confirm_up(); }
   [[nodiscard]] bool confirm_learn_in_down() { return learn_in_.confirm_down(); }
   void cancel_learn_in() { learn_in_.cancel(); }
@@ -167,7 +139,7 @@ class Elero : public Component, private RfTransportPort {
  private:
   // ─── Protocol-level methods (stay on Elero — not hardware) ─────────────────
   bool take_request(RfTaskRequest &request) override;
-  bool publish_completion(const TxResult &result) override;
+  void publish_completion(const TxResult &result) override;
   void receive_frame(const uint8_t *frame, size_t size) override;
 
   // ─── RF task entry point ───────────────────────────────────────────────────
@@ -227,9 +199,8 @@ class Elero : public Component, private RfTransportPort {
   // ─── FreeRTOS IPC (cross-core communication) ──────────────────────────────
 #ifdef USE_ESP32
   TaskHandle_t rf_task_handle_{nullptr};
-  QueueHandle_t rx_queue_handle_{nullptr};       ///< RF task -> main loop: RfPacketInfo
+  QueueHandle_t rf_event_queue_{nullptr};        ///< RF task -> main loop, in observation order
   QueueHandle_t tx_queue_handle_{nullptr};       ///< Main loop -> RF task: RfTaskRequest
-  QueueHandle_t tx_done_queue_handle_{nullptr};  ///< RF task -> main loop: TxResult
 #endif
 };
 

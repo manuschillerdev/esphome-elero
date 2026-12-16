@@ -797,6 +797,78 @@ TEST(ParseEdgeCases, DestsLenOverflow) {
 // Main
 // =============================================================================
 
+// =============================================================================
+// 0xD4 PROGRAM RESPONSE (receiver -> hub during pairing)
+// =============================================================================
+
+TEST(ProgramResponseParsing, ShortPhaseAckDecodesWithoutBlock) {
+  // Captured 2026-11-29 from an elero receiver (0xe73438) during auto-pairing,
+  // ~135 ms after P1. Two captures (counters 0x03 and 0x12) have byte-identical
+  // tails, so the tail is not encrypted: this short form carries no block.
+  const uint8_t raw[] = {0x1a, 0x03, 0xd4, 0x10, 0x00, 0x01, 0x00, 0xe7, 0x34, 0x38,
+                         0xe7, 0x34, 0x38, 0xe7, 0x34, 0x38, 0x01, 0x81, 0xa1, 0x02,
+                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x80};
+  const auto r = parse_packet(raw, sizeof(raw));
+  ASSERT_TRUE(r.valid) << r.reject_reason;
+  EXPECT_TRUE(r.complete_frame);
+  EXPECT_FALSE(r.encrypted_block);
+  EXPECT_EQ(r.type, msg_type::PROGRAM_RESPONSE);
+  EXPECT_EQ(r.counter, 0x03);
+  EXPECT_EQ(r.src_addr, 0xe73438u);
+  EXPECT_EQ(r.fwd_addr, 0xe73438u);
+  EXPECT_EQ(r.num_dests, 1);
+  EXPECT_EQ(r.dst_addr, 0x81a102u);
+  EXPECT_EQ(r.trailing.length, 7);
+  for (uint8_t i = 0; i < r.trailing.length; ++i) EXPECT_EQ(r.trailing.bytes[i], 0);
+  EXPECT_EQ(r.crc_ok, 1);
+  EXPECT_FLOAT_EQ(r.rssi, calc_rssi(0x41));
+}
+
+TEST(ProgramResponseParsing, ShortPhaseAckCounterInvariant) {
+  // Same capture shape, counter 0x12: identical tail decodes identically.
+  const uint8_t raw[] = {0x1a, 0x12, 0xd4, 0x10, 0x00, 0x01, 0x00, 0xe7, 0x34, 0x38,
+                         0xe7, 0x34, 0x38, 0xe7, 0x34, 0x38, 0x01, 0x81, 0xa1, 0x02,
+                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2d, 0x80};
+  const auto r = parse_packet(raw, sizeof(raw));
+  ASSERT_TRUE(r.valid) << r.reject_reason;
+  EXPECT_FALSE(r.encrypted_block);
+  EXPECT_EQ(r.counter, 0x12);
+  EXPECT_EQ(r.dst_addr, 0x81a102u);
+  EXPECT_FLOAT_EQ(r.rssi, calc_rssi(0x2d));
+}
+
+TEST(ProgramResponseParsing, CompletionFrameDecodesWithBlock) {
+  // Synthetic long-form completion D4: 3-byte-dest envelope, dest 000000,
+  // encrypted block (per eleropy/t-h-e completion handling).
+  uint8_t raw[32] = {};
+  raw[0] = 0x1d; raw[1] = 0x42; raw[2] = 0xd4; raw[3] = 0x10; raw[4] = 0x00;
+  raw[5] = 0x01; raw[6] = 0x01;              // sys, channel
+  write_addr(&raw[7], 0xe73438);             // src = receiver
+  write_addr(&raw[10], 0xe73438);            // bwd
+  write_addr(&raw[13], 0xcb52a4);            // fwd = gateway
+  raw[16] = 1;                               // one destination
+  write_addr(&raw[17], 0x000000);            // completion marker
+  raw[20] = 0x00; raw[21] = 0x01;            // prefix
+  const uint16_t code = calc_crypto_code(0x42);
+  // Note: msg_decode consumes plaintext bytes 0-1 (the crypto code) as XOR keys,
+  // so they always decode to 00 00. Use a marker at index 4 to verify round-trip.
+  uint8_t block[COMMAND_BLOCK_SIZE] = {static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code & 0xff),
+                                       0, 0, 0x99, 0, 0, 0};
+  protocol::msg_encode(block);
+  memcpy(&raw[22], block, COMMAND_BLOCK_SIZE);
+  raw[30] = 0x40; raw[31] = 0x80;            // rssi, lqi | CRC_OK
+
+  const auto r = parse_packet(raw, sizeof(raw));
+  ASSERT_TRUE(r.valid) << r.reject_reason;
+  EXPECT_TRUE(r.encrypted_block);
+  EXPECT_EQ(r.dst_addr, 0u);
+  EXPECT_EQ(r.src_addr, 0xe73438u);
+  EXPECT_EQ(r.fwd_addr, 0xcb52a4u);
+  EXPECT_EQ(r.channel, 1);
+  EXPECT_EQ(r.payload[0], 0);              // crypto code bytes are consumed by decode
+  EXPECT_EQ(r.payload[4], 0x99);           // marker round-trips
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

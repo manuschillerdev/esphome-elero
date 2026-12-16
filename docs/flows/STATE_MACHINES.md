@@ -94,9 +94,8 @@ stateDiagram-v2
     state SPAWN_RF_TASK {
         [*] --> CREATE_QUEUES
         note right of CREATE_QUEUES
-            rx_queue: depth 16, sizeof(RfPacketInfo)
-            tx_queue: depth 4, sizeof(RfTaskRequest)
-            tx_done_queue: depth 4, sizeof(TxResult)
+            rf_event_queue: depth 41, sizeof(RfEvent)
+            tx_queue: depth 8, sizeof(RfTaskRequest)
         end note
         CREATE_QUEUES --> CREATE_TASK: xTaskCreatePinnedToCore
         note right of CREATE_TASK
@@ -131,93 +130,28 @@ The RF task (`rf_task_func_`) runs as an infinite loop on Core 0. It exclusively
 
 ```mermaid
 flowchart TD
-    SLEEP["ulTaskNotifyTake(pdTRUE, 1ms)
-    woken by: ISR notification OR 1ms timeout"] --> TX_CHECK{tx_in_progress?}
-
-    TX_CHECK -->|No| DEQUEUE{"xQueueReceive
-    (tx_queue, 0)"}
-    TX_CHECK -->|Yes| POLL_TX
-
-    DEQUEUE -->|TX request| BUILD["build_tx_packet_(cmd)
-    select 0x44 button or 0x6a command builder
-    AES-128 encrypt, write to msg_tx_[]"]
-    BUILD --> START["driver_->load_and_transmit()
-    tx_owner_ = client
-    tx_in_progress = true"]
-    START --> RX_CHECK
-
-    DEQUEUE -->|REINIT_FREQ| ABORT_PENDING{"tx_owner_
-    != nullptr?"}
-    ABORT_PENDING -->|Yes| ABORT_NOTIFY["xQueueSend(tx_done_queue,
-    {owner, false})
-    tx_owner_ = nullptr
-    tx_in_progress = false"]
-    ABORT_PENDING -->|No| REINIT_DO
-    ABORT_NOTIFY --> REINIT_DO["received_ = false
-    update freq registers
-    driver_->set_frequency_regs()"]
-    REINIT_DO --> RX_CHECK
-
-    DEQUEUE -->|Empty| RX_CHECK
-
-    POLL_TX["driver_->poll_tx()"] --> TX_RESULT{result?}
-    TX_RESULT -->|PENDING| RX_CHECK
-    TX_RESULT -->|SUCCESS| TX_DONE_OK["xQueueSend(tx_done_queue,
-    {owner, true})
-    tx_owner_ = nullptr
-    tx_in_progress = false"]
-    TX_RESULT -->|FAILED| TX_DONE_FAIL["xQueueSend(tx_done_queue,
-    {owner, false})
-    tx_owner_ = nullptr
-    tx_in_progress = false"]
-    TX_DONE_OK --> RX_CHECK
-    TX_DONE_FAIL --> RX_CHECK
-
-    RX_CHECK{"driver_->has_data()?"} -->|Yes| DRAIN
-    RX_CHECK -->|No| HEALTH
-
-    subgraph DRAIN ["drain_fifo_()"]
-        D1["received_.exchange(false)"]
-        D1 --> D2["driver_->read_fifo(msg_rx_, sizeof)"]
-        D2 --> D3{count > 0?}
-        D3 -->|No| D_END[done]
-        D3 -->|Yes| D4["decode_fifo_packets_(count)"]
-        D4 --> D5["for each packet in buffer:
-        decode_packet() per frame
-        parse_packet, AES decrypt, CRC
-        stamp decoded_at_us"]
-        D5 --> D6["xQueueSend(rx_queue, &pkt)
-        or drop + warn if full"]
-        D6 --> D_END
-    end
-
-    DRAIN --> HEALTH
-
-    HEALTH{"idle AND
-    5s elapsed?"} -->|Yes| HCHECK["driver_->check_health()
-    OK: no action
-    FIFO_OVERFLOW/STUCK/UNRECOVERABLE:
-    driver_->recover()"]
-    HEALTH -->|No| STACK_CHECK
-    HCHECK --> STACK_CHECK
-
-    STACK_CHECK{"30s elapsed?"} -->|Yes| HWM["log uxTaskGetStackHighWaterMark()"]
-    STACK_CHECK -->|No| WDT
-    HWM --> WDT
-
-    WDT["esp_task_wdt_reset()
-    (feed ESP-IDF watchdog)"] --> SLEEP
+    WAKE["RF task wakes"] --> RX["Drain a bounded batch of received frames"]
+    RX --> CHECK{"RX idle, TX idle, result slot available?"}
+    CHECK -->|Yes| REQ["Take one transmit or frequency request"]
+    CHECK -->|No| POLL
+    REQ --> POLL["Poll the active transmission"]
+    POLL --> RESULT{"Transmit result available?"}
+    RESULT -->|Yes| POST["Publish result to rf_event_queue"]
+    RESULT -->|No| AGAIN
+    POST --> AGAIN["Drain frames received at the return to RX"]
+    AGAIN --> HEALTH["Run watchdog when idle"]
+    HEALTH --> WAIT["Wait for notification or next RF task tick"]
+    WAIT --> WAKE
 ```
 
 ### IPC Structures
 
 | Struct | Queue | Direction | Description |
 |--------|-------|-----------|-------------|
-| `RfTaskRequest` | `tx_queue` (depth 4) | Core 1 -> Core 0 | TX commands or frequency reinit requests |
-| `TxResult` | `tx_done_queue` (depth 4) | Core 0 -> Core 1 | TX completion notifications (`{client, success}`) |
-| `RfPacketInfo` | `rx_queue` (depth 16) | Core 0 -> Core 1 | Decoded RX packets with metadata |
+| `RfTaskRequest` | `tx_queue` (depth 8) | Core 1 -> Core 0 | Transmit or change frequency |
+| `RfEvent` | `rf_event_queue` (depth 41) | Core 0 -> Core 1 | Decoded `RfPacketInfo` or `TxResult` with its client and attempt ID |
 
-All queues use copy semantics (`xQueueSend`/`xQueueReceive`). No pointers to shared mutable state cross the core boundary.
+Core 0 publishes both event types in observation order. It reserves the last slot for a transmit result. When the queue is full, it continues servicing the radio and defers new requests until Core 1 makes space.
 
 ---
 
@@ -227,41 +161,12 @@ All queues use copy semantics (`xQueueSend`/`xQueueReceive`). No pointers to sha
 
 ```mermaid
 flowchart TD
-    START["Elero::loop()"] --> RX_DRAIN
-
-    subgraph RX_DRAIN ["1. Drain rx_queue"]
-        RX1{"xQueueReceive
-        (rx_queue, 0)"} -->|RfPacketInfo| DISPATCH
-        RX1 -->|empty| TX_DRAIN_START
-
-        subgraph DISPATCH ["dispatch_packet(pkt)"]
-            DP1["Find device name for logging
-            (registry_->find by address)"]
-            DP1 --> DP2["ESP_LOGD JSON log
-            (status/command/button/unknown variants)"]
-            DP2 --> DP3["registry_->on_rf_packet(pkt, timestamp)
-            - notify_rf_packet_() to all adapters
-            - status (0xCA/0xC9): find device, update rf_meta,
-              dispatch_status_() to FSM, notify_state_changed_()
-            - command (0x6A): track_remote_()"]
-            DP3 --> DP4["Log dispatch_us + queue_transit_us
-            Update stats counters
-            (adapters only called if snapshot diff != 0)"]
-        end
-
-        DISPATCH --> RX1
-    end
-
-    TX_DRAIN_START --> TX_DRAIN
-
-    subgraph TX_DRAIN ["2. Drain tx_done_queue"]
-        TX1{"xQueueReceive
-        (tx_done_queue, 0)"} -->|TxResult| TX2["Update stat counters
-        client->on_tx_complete(success)
-        (CommandSender state machine)"]
-        TX1 -->|empty| REG_LOOP_START
-        TX2 --> TX1
-    end
+    START["Elero::loop()"] --> EVENT{"Next RF event?"}
+    EVENT -->|RfPacketInfo| DISPATCH["Dispatch decoded packet to hub and registry"]
+    EVENT -->|TxResult| COMPLETE["Update counters and complete the client attempt"]
+    DISPATCH --> EVENT
+    COMPLETE --> EVENT
+    EVENT -->|empty| REG_LOOP_START
 
     REG_LOOP_START --> REG_LOOP
 
@@ -280,7 +185,8 @@ flowchart TD
         EleroWebServer: mg_mgr_poll)"]
     end
 
-    REG_LOOP --> STATS["4. publish_stats_()
+    REG_LOOP --> LEARN["learn_in_.loop(this)"]
+    LEARN --> STATS["publish_stats_()
     (throttled to every 30s)"]
 ```
 
@@ -295,13 +201,13 @@ The `dispatch_packet()` function is the slow-path handler for decoded RX packets
 | 3 | Call `registry_->on_rf_packet(pkt, timestamp)` which fans out to adapters and FSMs |
 | 4 | Log timing metrics (`dispatch_us`, `queue_transit_us`) and update stats counters |
 
-While `dispatch_packet()` runs on Core 1, the RF task continues independently on Core 0, servicing the radio and buffering additional packets in the rx_queue.
+While `dispatch_packet()` runs on Core 1, the RF task continues independently on Core 0, servicing the radio and buffering additional packets in the rf_event_queue.
 
 ---
 
 ## 4. Sending Commands (TX Path)
 
-Commands flow from user actions through the adapter layer, into the registry, through `CommandSender`, across the `tx_queue` to the RF task on Core 0, and back via `tx_done_queue`.
+Commands flow from user actions through the adapter layer, into the registry, through `CommandSender`, across the `tx_queue` to the RF task on Core 0, and back via `rf_event_queue`.
 
 ```mermaid
 sequenceDiagram
@@ -312,8 +218,8 @@ sequenceDiagram
         participant Sender as CommandSender
         participant ReqTx as request_tx()
     end
-    participant TXQ as tx_queue<br/>(depth 4)
-    participant DQ as tx_done_queue<br/>(depth 4)
+    participant TXQ as tx_queue<br/>(depth 8)
+    participant DQ as rf_event_queue<br/>(depth 41)
     box rgb(40,40,60) Core 0 -- RF Task
         participant RF as rf_task_func_
         participant Driver as Radio Driver
@@ -353,7 +259,7 @@ sequenceDiagram
     RF->>DQ: xQueueSend(TxResult{client, true})
 
     Note over Sender: Next main loop iteration
-    User->>DQ: Elero::loop() drains tx_done_queue
+    User->>DQ: Elero::loop() drains rf_event_queue
     DQ->>Sender: on_tx_complete(true)
 
     alt more packets needed
@@ -423,7 +329,7 @@ sequenceDiagram
         participant ISR as GDO0 ISR
         participant RF as rf_task_func_
     end
-    participant RXQ as rx_queue<br/>(depth 16)
+    participant RXQ as rf_event_queue<br/>(depth 41)
     box rgb(40,60,40) Core 1 -- ESPHome Loop
         participant MainLoop as Elero::loop()
         participant Disp as dispatch_packet()
@@ -619,8 +525,8 @@ The system uses strict core isolation via FreeRTOS queues with copy semantics:
 | Aspect | Core 0 (RF Task) | Core 1 (ESPHome Loop) |
 |--------|-------------------|----------------------|
 | **Owns** | SPI bus, CC1101 hardware | DeviceRegistry, adapters, ESPHome entities |
-| **Reads from** | `tx_queue` | `rx_queue`, `tx_done_queue` |
-| **Writes to** | `rx_queue`, `tx_done_queue` | `tx_queue` |
+| **Reads from** | `tx_queue` | `rf_event_queue` |
+| **Writes to** | `rf_event_queue` | `tx_queue` |
 | **Shared state** | None | None |
 | **Atomic** | `received_` (ISR -> RF task) | Stat counters (RF task -> stats sensors) |
 
@@ -668,7 +574,7 @@ Position and brightness are always **derived** from `(state, now, config)` -- ne
 
 | Error Type | Detection | Recovery |
 |------------|-----------|----------|
-| **TX failure** | `poll_tx()` returns `FAILED` | Report failure via `tx_done_queue`, CommandSender retries |
+| **TX failure** | `poll_tx()` returns `FAILED` | Report failure via `rf_event_queue`, CommandSender retries |
 | **FIFO overflow** | `read_status_reliable_()` overflow bit | `driver_->recover()` (flush FIFOs, return to RX) |
 | **Stuck radio** | Health check every 5s reads MARCSTATE | `driver_->recover()` (reset and reinit if needed) |
 | **Queue full** | `xQueueSend` returns != `pdPASS` | Log warning, drop packet, increment stat counter |

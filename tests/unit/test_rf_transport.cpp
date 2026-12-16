@@ -8,6 +8,7 @@
 #define ESP_LOGE(tag, format, ...) ((void)0)
 #define ESP_LOGW(tag, format, ...) ((void)0)
 #include "elero/command_sender.h"
+#include "elero/learn_in_manager.h"
 
 using namespace esphome::elero;
 namespace {
@@ -55,12 +56,12 @@ class Port : public RfTransportPort {
   std::deque<TxResult> completions;
   std::vector<std::vector<uint8_t>> received;
   bool take_request(RfTaskRequest &request) override {
-    if (requests.empty()) return false;
+    if (requests.empty() || completions.size() >= 8) return false;
     request = requests.front(); requests.pop_front(); return true;
   }
-  bool publish_completion(const TxResult &result) override {
-    if (completions.size() == 8) return false;
-    completions.push_back(result); return true;
+  void publish_completion(const TxResult &result) override {
+    ASSERT_LT(completions.size(), 8u);
+    completions.push_back(result);
   }
   void receive_frame(const uint8_t *data, size_t size) override {
     received.emplace_back(data, data + size);
@@ -101,6 +102,43 @@ class RfTransportTest : public ::testing::Test {
 };
 }
 
+TEST_F(RfTransportTest, ExpiredRequestIsDroppedWithoutTransmitting) {
+  Client client;
+  port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
+  port.requests.back().not_after_ms = time.millis() + 100;
+
+  time.advance(99);
+  transport.step(port);
+  transport.step(port);  // flush the completion
+  EXPECT_EQ(radio.sent.size(), 1u);  // admitted before its deadline
+  EXPECT_EQ(port.completions.size(), 1u);
+
+  port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
+  port.requests.back().not_after_ms = time.millis() + 50;
+  time.advance(51);  // expired while queued
+  transport.step(port);
+  EXPECT_EQ(radio.sent.size(), 1u);  // zero transmissions for the expired request
+  transport.step(port);
+  EXPECT_EQ(port.completions.size(), 1u);  // and no completion callback
+}
+
+TEST_F(RfTransportTest, WrappedDeadlineIsStillADeadline) {
+  Client client;
+  time.current_time = UINT32_MAX - 10;
+  port.request_tx(&client, {});
+  port.requests.back().has_deadline = true;
+  port.requests.back().not_after_ms = time.millis() + 5;  // wraps to 4
+  time.advance(6);  // past the wrapped deadline
+  transport.step(port);
+  EXPECT_TRUE(radio.sent.empty());
+  // No deadline: sends at any time.
+  port.request_tx(&client, {});
+  transport.step(port);
+  EXPECT_EQ(radio.sent.size(), 1u);
+}
+
 TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   for (uint32_t attempt = 1; attempt <= 8; ++attempt) port.enqueue(attempt);
   transport.step(port);
@@ -109,14 +147,14 @@ TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   port.enqueue(10);
   for (int i = 0; i < 20; ++i) transport.step(port);
   ASSERT_EQ(port.completions.size(), 8u);
-  ASSERT_EQ(radio.sent.size(), 9u);
-  ASSERT_EQ(port.requests.size(), 1u);
+  ASSERT_EQ(radio.sent.size(), 8u);
+  ASSERT_EQ(port.requests.size(), 2u);
   radio.frames = {{1}, {}, {2}}; // CRC rejection between two valid frames
   radio.health = RadioHealth::STUCK;
   transport.step(port);
   EXPECT_EQ(port.received, (std::vector<std::vector<uint8_t>>{{1}, {2}}));
   EXPECT_EQ(radio.recoveries, 1u);
-  EXPECT_EQ(radio.sent.size(), 9u);
+  EXPECT_EQ(radio.sent.size(), 8u);
   for (uint32_t expected = 1; expected <= 10; ++expected) {
     ASSERT_FALSE(port.completions.empty());
     EXPECT_EQ(port.completions.front().attempt, expected);
@@ -126,6 +164,35 @@ TEST_F(RfTransportTest, SaturationRetainsResultsAndContinuesRxAndRecovery) {
   }
   EXPECT_TRUE(port.completions.empty());
   EXPECT_EQ(radio.sent.size(), 10u);
+}
+
+TEST_F(RfTransportTest, PublishResultsInOrderWithFramesBeforeTxAndAtRxHandoff) {
+  struct OrderedPort : Port {
+    std::vector<int> events;
+    void publish_completion(const TxResult &result) override {
+      events.push_back(result.success ? 1 : -1);
+      Port::publish_completion(result);
+    }
+    void receive_frame(const uint8_t *data, size_t size) override {
+      events.push_back(data[0]);
+      Port::receive_frame(data, size);
+    }
+  } ordered;
+  struct ReplyRadio : FakeRadio {
+    TxPollResult poll_tx() override {
+      frames.push_back({42});
+      return TxPollResult::SUCCESS;
+    }
+  } driver;
+  RfTransport ordered_transport(driver, rx, tx);
+  driver.frames = {{41}};
+  ordered.enqueue(1);
+  ordered_transport.step(ordered);
+  driver.frames = {{43}};
+  driver.accept = false;
+  ordered.enqueue(2);
+  ordered_transport.step(ordered);
+  EXPECT_EQ(ordered.events, (std::vector<int>{41, 1, 42, 43, -1}));
 }
 
 TEST_F(RfTransportTest, DriverCountsOverflowAndWatchdogRecoveryOnce) {
@@ -180,6 +247,34 @@ TEST_F(RfTransportTest, FailedDriverCompletesActiveAndQueuedRequestsWithoutHardw
   EXPECT_EQ(port.completions[0].attempt, 1u);
   EXPECT_EQ(port.completions[1].attempt, 2u);
   EXPECT_EQ(radio.polls, 1u);
+}
+
+TEST_F(RfTransportTest, CancelOrTimeoutDropsUnsentRemovalBeforeNewSession) {
+  LearnInManager manager;
+  LearnInStartRequest request{.src_addr = 0x010203, .channel = 1, .session_timeout_ms = 100,
+                              .mode = LearnInMode::REMOVE_LINK, .receiver = 0x040506};
+  radio.partial = true;  // A receive is in progress. The accepted removal must wait.
+  ASSERT_TRUE(manager.start(request));
+  manager.loop(&port);
+  transport.step(port);
+  ASSERT_EQ(port.requests.size(), 1u);
+  ASSERT_TRUE(radio.sent.empty());
+  manager.cancel();
+
+  ASSERT_TRUE(manager.start(request));
+  manager.loop(&port);
+  time.advance(request.session_timeout_ms);
+  manager.loop(&port);
+  ASSERT_EQ(manager.state(), LearnInState::TIMED_OUT);
+
+  request.mode = LearnInMode::OPEN_STANDBY;
+  ASSERT_TRUE(manager.start(request));
+  manager.loop(&port);
+  ASSERT_EQ(port.requests.size(), 3u);
+  radio.partial = false;
+  while (!port.requests.empty()) transport.step(port);
+  ASSERT_EQ(radio.sent.size(), 1u);
+  EXPECT_EQ(radio.sent.front()[packet::pkt_offset::TYPE], packet::msg_type::COMMAND);
 }
 
 TEST_F(RfTransportTest, CancelledCompletionCannotCompleteNewAttempt) {

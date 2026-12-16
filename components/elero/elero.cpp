@@ -13,6 +13,7 @@
 
 #ifdef USE_ESP32
 #include <esp_timer.h>
+#include <esp_mac.h>
 #include <esp_task_wdt.h>
 #endif
 
@@ -31,39 +32,28 @@ static const char *const TAG_RF = "elero.rf";
 
 void Elero::loop() {
 #ifdef USE_ESP32
-  // ─── Core 1: Drain FreeRTOS queues from RF task, run ESPHome dispatch ──────
-
-  // 1. Drain TX completion results first so CommandSender timeouts don't sit
-  // behind slow RX/logging work on the main loop.
-  TxResult result{};
-  while (xQueueReceive(this->tx_done_queue_handle_, &result, 0) == pdPASS) {
-    if (result.success) {
-      this->stat_tx_success_++;
+  RfEvent event;
+  while (xQueueReceive(this->rf_event_queue_, &event, 0) == pdPASS) {
+    if (const auto *result = std::get_if<TxResult>(&event)) {
+      if (result->success) ++this->stat_tx_success_;
+      else ++this->stat_tx_fail_;
+      if (result->client != nullptr) result->client->complete_tx_attempt(result->attempt, result->success);
     } else {
-      this->stat_tx_fail_++;
+      this->dispatch_packet(std::get<RfPacketInfo>(event));
     }
-    if (result.client != nullptr) {
-      result.client->complete_tx_attempt(result.attempt, result.success);
-    }
-  }
-
-  // 2. Drain decoded RX packets from RF task
-  RfPacketInfo pkt{};
-  while (xQueueReceive(this->rx_queue_handle_, &pkt, 0) == pdPASS) {
-    this->dispatch_packet(pkt);
   }
 
   uint32_t now = millis();
 
-  // 3. Registry loop (state machines, command queues, adapter loops)
+  // Registry loop (state machines, command queues, adapter loops)
   if (this->registry_ != nullptr) {
     this->registry_->loop(now);
   }
 
-  // 4. Learn-in / provisioning loop (transport-agnostic RF primitives)
+  // Learn-in / provisioning loop (transport-agnostic RF primitives)
   this->learn_in_.loop(this);
 
-  // 5. Publish RF stats sensors (throttled to every 30s)
+  // Publish RF stats sensors (throttled to every 30s)
   this->publish_stats_();
 #endif
 }
@@ -105,7 +95,9 @@ void Elero::receive_frame(const uint8_t *frame, size_t fifo_count) {
       pkt->timestamp_ms = millis();
 #ifdef USE_ESP32
       pkt->decoded_at_us = esp_timer_get_time();
-      if (xQueueSend(this->rx_queue_handle_, &(*pkt), 0) != pdPASS) {
+      // Core 0 is the sole producer. Leave one slot for the active transmission.
+      const RfEvent event{*pkt};
+      if (uxQueueSpacesAvailable(this->rf_event_queue_) <= 1 || xQueueSend(this->rf_event_queue_, &event, 0) != pdPASS) {
         ESP_LOGW(TAG, "RX queue full, dropping packet cnt=%d", pkt->cnt);
         this->stat_rx_drops_.fetch_add(1, std::memory_order_relaxed);
       }
@@ -199,6 +191,13 @@ void Elero::setup() {
       this->registry_->init_preferences();
     }
 
+    this->learn_in_.set_on_paired([this](uint32_t receiver, ControlLink link, ControlLink trained_remote) {
+      return this->registry_->record_learned_link(receiver, link, trained_remote) != nullptr;
+    });
+    this->learn_in_.set_on_removal_sent([this](ControlLink link, std::vector<uint32_t> &unsaved) {
+      return this->registry_->forget_control_link(link, unsaved);
+    });
+
     // Setup all output adapters (MQTT, etc.)
     this->registry_->setup_adapters();
 
@@ -211,13 +210,11 @@ void Elero::setup() {
 
 #ifdef USE_ESP32
   // ─── Create FreeRTOS queues and spawn RF task on Core 0 ────────────────────
-  this->rx_queue_handle_ = xQueueCreate(32, sizeof(RfPacketInfo));
+  // Room for 32 received packets, eight queued results and the active TX result.
+  this->rf_event_queue_ = xQueueCreate(32 + 8 + 1, sizeof(RfEvent));
   this->tx_queue_handle_ = xQueueCreate(8, sizeof(RfTaskRequest));
-  this->tx_done_queue_handle_ = xQueueCreate(8, sizeof(TxResult));
 
-  if (this->rx_queue_handle_ == nullptr ||
-      this->tx_queue_handle_ == nullptr ||
-      this->tx_done_queue_handle_ == nullptr) {
+  if (this->rf_event_queue_ == nullptr || this->tx_queue_handle_ == nullptr) {
     ESP_LOGE(TAG, "Failed to create FreeRTOS queues (heap exhausted?)");
     this->mark_failed();
     return;
@@ -277,17 +274,19 @@ void Elero::rf_task_func_(void *arg) {
 
 bool Elero::take_request(RfTaskRequest &request) {
 #ifdef USE_ESP32
+  if (uxQueueSpacesAvailable(this->rf_event_queue_) == 0) return false;
   return xQueueReceive(this->tx_queue_handle_, &request, 0) == pdPASS;
 #else
   return false;
 #endif
 }
 
-bool Elero::publish_completion(const TxResult &result) {
+void Elero::publish_completion(const TxResult &result) {
 #ifdef USE_ESP32
-  return xQueueSend(this->tx_done_queue_handle_, &result, 0) == pdPASS;
-#else
-  return false;
+  const RfEvent event{result};
+  const auto queued = xQueueSend(this->rf_event_queue_, &event, 0);
+  configASSERT(queued == pdPASS);  // take_request reserved the slot before starting TX.
+  (void) queued;
 #endif
 }
 
@@ -325,6 +324,7 @@ bool Elero::request_tx(TxClient *client, const EleroCommand &cmd) {
   req.cmd = cmd;
   req.client = client;
   req.attempt = client != nullptr ? client->begin_tx_attempt() : 0;
+  req.has_deadline = client != nullptr && client->tx_deadline(req.not_after_ms);
   return xQueueSend(this->tx_queue_handle_, &req, 0) == pdPASS;
 #else
   return false;
@@ -348,7 +348,7 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
     ESP_LOGV(TAG_RF, "RX group type=0x45 cnt=%u hop=0x%02x ch=%u src=0x%06" PRIx32 " bwd=0x%06" PRIx32
              " fwd=0x%06" PRIx32 " selectors=[%s] encoded=[%s] decoded=[%s]",
              pkt.cnt, pkt.hop, pkt.channel, pkt.src, pkt.backward_address(), pkt.forward_address(),
-             format_hex_pretty_to(selectors, pkt.raw + packet::pkt_offset::FIRST_DEST, pkt.destination_bytes, ' '),
+             format_hex_pretty_to(selectors, pkt.selectors().data(), pkt.selectors().size(), ' '),
              format_hex_pretty_to(encoded, pkt.encoded_block(), packet::COMMAND_BLOCK_SIZE, ' '),
              format_hex_pretty_to(decoded, pkt.payload, packet::COMMAND_BLOCK_SIZE, ' '));
   } else {
@@ -356,6 +356,8 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
              pkt.src, pkt.dst, pkt.type, pkt.command, pkt.state, pkt.cnt);
   }
 #endif
+
+  if (this->learn_in_.is_active()) this->learn_in_.on_receiver_frame(pkt);
 
   // Dispatch through unified device registry (state machines, adapters, observers)
   if (this->registry_ != nullptr) {
@@ -374,6 +376,51 @@ void Elero::dispatch_packet(const RfPacketInfo &pkt) {
 #endif
 }
 
+
+// Hub-owned learn-in admission: every adapter (web, MQTT, native API) gets the
+// same decision; adapters only parse transport syntax.
+bool Elero::start_learn_in(const LearnInStartRequest &request) {
+  if (registry_ == nullptr) return false;
+  if ((request.mode == LearnInMode::TRAIN || request.mode == LearnInMode::AUTO_PAIR ||
+       request.mode == LearnInMode::REMOVE_LINK) && !registry_->can_save_devices()) return false;
+  auto saved_link = [this](uint32_t receiver, uint32_t src, uint8_t channel) {
+    auto *cover = registry_->find(receiver, DeviceType::COVER);
+    return cover != nullptr && cover->has_control_link(ControlLink::from(src, channel));
+  };
+  if (!learn_in_request_allowed(request, this->default_remote_address(), saved_link)) {
+    ESP_LOGW(TAG, "Learn-in rejected by admission rules (mode=%u receiver=0x%06" PRIx32 ")",
+             static_cast<unsigned>(request.mode), request.receiver);
+    return false;
+  }
+  return learn_in_.start(request);
+}
+
+uint32_t Elero::default_remote_address() const {
+#ifdef USE_ESP32
+  uint8_t mac[6] = {0};
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) return 1;
+  const uint32_t addr = (static_cast<uint32_t>(mac[3]) << 16) |
+                        (static_cast<uint32_t>(mac[4]) << 8) | static_cast<uint32_t>(mac[5]);
+  return addr != 0 ? addr : 1;
+#else
+  return 1;
+#endif
+}
+
+bool Elero::dispatch_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
+                             uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2,
+                             uint8_t hop) {
+  // Saved devices always take the registry path, like MQTT and the native API.
+  // Pairing probes another channel through LearnInManager, not through here.
+  if (this->registry_ != nullptr) {
+    Device *dev = this->registry_->find(dst_addr);
+    if (dev != nullptr) {
+      return this->registry_->command_device(*dev, command);
+    }
+  }
+  return this->send_raw_command(dst_addr, src_addr, channel, command, payload_1, payload_2, type, type2,
+                                hop, {}, {});
+}
 
 bool Elero::send_raw_command(uint32_t dst_addr, uint32_t src_addr, uint8_t channel, uint8_t command,
                               uint8_t payload_1, uint8_t payload_2, uint8_t type, uint8_t type2, uint8_t hop,

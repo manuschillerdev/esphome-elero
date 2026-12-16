@@ -1,7 +1,12 @@
+import {ControlLink} from './ControlLink';
 import {HaCoverState} from './HaCoverState';
 import {CoverMovementMode} from './CoverMovementMode';
 import {CoverTiltMode} from './CoverTiltMode';
 interface BlindConfig {
+  /**
+   * Configured links for this cover, including the selected command route.
+   */
+  'links'?: ControlLink[];
   /**
    * 3-byte destination address (hex string)
    * @example 0xa831e5

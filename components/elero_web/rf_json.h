@@ -43,21 +43,20 @@ inline std::string build_rf_json(const RfPacketInfo &pkt) {
     for (uint8_t i = 0; i < pkt.num_address_dests; ++i)
       destinations.add(hex_str(pkt.dst_addrs[i]));
 
-    const size_t first = packet::pkt_offset::FIRST_DEST;
-    const size_t prefix = first + pkt.destination_bytes;
     auto selectors = root["selectors"].to<JsonArray>();
-    if (packet::uses_one_byte_selector_envelope(pkt.type)) {
-      for (uint8_t selector : raw.subspan(first, pkt.destination_bytes)) selectors.add(selector);
-    }
+    for (uint8_t selector : pkt.selectors()) selectors.add(selector);
     if (pkt.type == packet::msg_type::BUTTON_GROUP) {
       root["bwd"] = hex_str(pkt.backward_address());
       root["fwd"] = hex_str(pkt.forward_address());
       root["encoded_bytes"] = format_rf_bytes({pkt.encoded_block(), packet::COMMAND_BLOCK_SIZE});
     }
-    root["prefix"] = format_rf_bytes(raw.subspan(prefix, packet::PREFIX_SIZE));
-    root["decoded_bytes"] = format_rf_bytes(pkt.payload);
-    root["trailing"] = format_rf_bytes(raw.subspan(
-        prefix + packet::PREFIX_SIZE + packet::COMMAND_BLOCK_SIZE, pkt.trailing_length));
+    // The short 0xD4 phase ack has no prefix or encrypted block on the wire;
+    // report only what the receiver actually sent. Offsets come from the decoder.
+    if (pkt.encrypted_block) {
+      root["prefix"] = format_rf_bytes(raw.subspan(pkt.prefix_offset, packet::PREFIX_SIZE));
+      root["decoded_bytes"] = format_rf_bytes(pkt.payload);
+    }
+    root["trailing"] = format_rf_bytes(raw.subspan(pkt.tail_offset, pkt.trailing_length));
   });
 }
 

@@ -107,6 +107,7 @@ constexpr uint8_t COMMAND_ALT = 0x69;         ///< Alternate command format
 constexpr uint8_t PROGRAM = 0x70;             ///< Single-channel programming/P selector packet
 constexpr uint8_t STATUS = 0xca;              ///< Status response from blind
 constexpr uint8_t STATUS_ALT = 0xc9;          ///< Alternate status format
+constexpr uint8_t PROGRAM_RESPONSE = 0xd4;    ///< Programming phase ack / completion from receiver
 }  // namespace msg_type
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -221,6 +222,7 @@ constexpr uint8_t TYPE2 = button::TYPE2;            ///< type2 for programming/P
 constexpr uint8_t HOP = button::HOP;                ///< hop count for programming/P selector packets
 constexpr uint8_t COMMAND = command::PROGRAM;       ///< Canonical single-channel P command byte
 constexpr uint8_t PACKETS = button::PACKETS;        ///< Packets per programming/P phase
+constexpr uint8_t TRAINING_MARKER = 2;              ///< Decoded block byte 5 in P1 and P3
 }  // namespace program
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -268,7 +270,7 @@ struct ParseResult {
 
   // Destination info
   uint8_t num_dests{0};   ///< Number of destinations
-  uint8_t dests_len{0};   ///< Total bytes for destinations
+  uint8_t dests_len{0};   ///< Wire width of the destination list, including P1 selector padding
 
   // RSSI/LQI (appended by CC1101)
   uint8_t rssi_raw{0};    ///< Raw RSSI byte
@@ -278,7 +280,10 @@ struct ParseResult {
 
   // Payload (after decryption)
   uint8_t payload[COMMAND_BLOCK_SIZE]{};
+  bool encrypted_block{true};  ///< False for the short 0xD4 phase ack (plain tail, no block)
   FrameTail trailing{};
+  uint8_t prefix_offset{0};  ///< In raw: start of the 2-byte prefix (only with encrypted_block)
+  uint8_t tail_offset{0};    ///< In raw: start of the trailing bytes
   uint8_t command{0};     ///< Command byte (for command/selector packets)
   uint8_t state{0};       ///< State byte (for status packets)
 };
@@ -331,9 +336,9 @@ inline bool uses_one_byte_selector_envelope(uint8_t type) {
 
 /// Check if packet type uses a 3-byte address destination envelope.
 /// @param type Message type byte
-/// @return true for address envelopes (0x6a, 0x69, 0xca, 0xc9)
+/// @return true for address envelopes (0x6a, 0x69, 0xca, 0xc9, 0xd4)
 inline bool uses_three_byte_address_envelope(uint8_t type) {
-  return is_command_packet(type) || is_status_packet(type);
+  return is_command_packet(type) || is_status_packet(type) || type == msg_type::PROGRAM_RESPONSE;
 }
 
 /// Check if packet type carries a command byte in the decrypted payload.
@@ -583,6 +588,8 @@ namespace esphome::elero {
 /// TX command structure used by CommandSender and the hub's request_tx() API.
 /// Lives outside the packet namespace since it's used directly by CommandSender,
 /// DeviceRegistry, and the hub.
+enum class ProgrammingLayout : uint8_t { STANDARD, TRAINING, PADDED_SELECTOR, ZERO_BLOCK };
+
 struct EleroCommand {
   uint8_t counter;
   uint32_t dst_addr;   ///< Destination address (blind/light we control)
@@ -599,6 +606,7 @@ struct EleroCommand {
   // must fit the same frame budget, even while the command waits in the radio queue.
   uint8_t frame_data[packet::MAX_VARIABLE_BYTES]{};
   uint8_t trailing_length{0};
+  ProgrammingLayout programming_layout{ProgrammingLayout::STANDARD};
 
   /// Supply a packed destination list and any opaque bytes after the command block.
   /// An empty list uses the command's channel or single destination address.

@@ -11,6 +11,7 @@ import type {
 // This simulates a gateway for UI development, not RF framing/encryption or motor firmware.
 const PORT = Number(process.env.MOCK_PORT ?? 8080)
 const DEFAULT_NAME = 'Mock Elero Gateway'
+const SNAPSHOT_VERSION = 3
 const STEP_MS = 300
 const hex = (value: number, width = 2) => `0x${value.toString(16).padStart(width, '0')}`
 const defaults = { command_up: '0x20', command_down: '0x40', command_stop: '0x10', command_check: '0x00', command_tilt: '0x24' }
@@ -45,7 +46,8 @@ seed({ device_type: 'remote', dst_address: '0x17a753', name: 'Fernbedienung 1' }
 seed({ device_type: 'remote', dst_address: '0x28b864', name: 'Fernbedienung 2' })
 groups.set('grp_terrasse_k8x2p1', { id: 'grp_terrasse_k8x2p1', name: 'Terrasse', device_ids: ['0x313238', '0x413238'] })
 
-function seed(config: DeviceSnapshot): Device {
+function seed(input: DeviceSnapshot): Device {
+  const config = validateDevice(input)
   const device: Device = { config: { enabled: true, ...config }, value: config.device_type === 'cover' ? 0.5 : 0,
     state: config.device_type === 'cover' ? 'stopped' : config.device_type === 'light' ? 'light_off' : 'unknown',
     source: 'unknown', lastSeen: 0, rssi: -70, updatedAt: 1 }
@@ -56,14 +58,30 @@ function address(value: string): string {
   if (!/^0x[\da-f]{1,6}$/i.test(value) || Number(value) === 0) throw new Error('Address must be a nonzero 3-byte hex string')
   return hex(Number(value), 6)
 }
-function validateDevice(input: DeviceSnapshot): DeviceSnapshot {
-  const config = { ...input, dst_address: address(input.dst_address) }
+function validateDevice(input: DeviceSnapshot, previous?: DeviceSnapshot): DeviceSnapshot {
+  const config = { ...previous, ...input, dst_address: address(input.dst_address) }
   if (config.name && Buffer.byteLength(config.name) > 23) throw new Error('Device name exceeds 23 bytes')
   if (config.device_type !== 'remote') {
-    config.src_address = address(config.src_address ?? '0x000001')
+    config.src_address ??= '0x000001'
     config.channel ??= 1
-    if (!Number.isInteger(config.channel) || config.channel < 1 || config.channel > 255) throw new Error('Channel must be 1..255')
+    const routeCleared = config.device_type === 'cover' && config.src_address === '0x000000' && config.channel === 0
+    if (!routeCleared) config.src_address = address(config.src_address)
+    const minChannel = config.device_type === 'cover' ? 0 : 1
+    if (!Number.isInteger(config.channel) || config.channel < minChannel || config.channel > 255) throw new Error('Invalid command channel')
   }
+  if (config.device_type === 'cover') {
+    const route = { src_address: config.src_address!, channel: config.channel! }
+    const selected = route.channel ? [route] : []
+    const links = input.links ?? [...selected, ...(previous?.links ?? [])]
+    const unique = new Map<string, typeof route>()
+    for (const link of links) {
+      const src = address(link.src_address)
+      if (!Number.isInteger(link.channel) || link.channel < 1 || link.channel > 255) throw new Error('Invalid link channel')
+      unique.set(src + '/' + link.channel, { src_address: src, channel: link.channel })
+    }
+    if (selected.length && !unique.delete(route.src_address + '/' + route.channel)) throw new Error('Missing selected route in links')
+    config.links = [...selected, ...[...unique.values()].sort((a, b) => a.src_address.localeCompare(b.src_address) || a.channel - b.channel)]
+  } else if (input.links !== undefined) throw new Error('Only covers have control links')
   for (const key of ['open_duration_ms', 'close_duration_ms', 'dim_duration_ms'] as const) {
     const value = config[key]
     if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 0xffffffff)) throw new Error(`Invalid ${key}`)
@@ -80,7 +98,7 @@ function configEvent(device: Device): DeviceUpsertedData {
   if (c.device_type === 'remote') return common
   const rf = { ...common, channel: c.channel ?? 1, remote: c.src_address ?? '0x000001', enabled: c.enabled ?? true }
   if (c.device_type === 'light') return { ...rf, dim_ms: c.dim_duration_ms ?? 0 }
-  return { ...rf, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
+  return { ...rf, links: c.links, open_ms: c.open_duration_ms ?? 0, close_ms: c.close_duration_ms ?? 0, poll_ms: 300000,
     supports_tilt: c.supports_tilt ?? false, movement_mode: c.movement_mode ?? 'standard', tilt_mode: c.tilt_mode ?? 'preset', ...Object.fromEntries(Object.keys(defaults).map(key => [key, c[key as keyof DeviceSnapshot] ?? defaults[key as keyof typeof defaults]])) }
 }
 function isReceiverEvent(state: RfStateName) {
@@ -119,9 +137,10 @@ function config(): ConfigData {
   for (const device of devices.values()) {
     const c = configEvent(device)
     const { device_type: type, ...entry } = c
-    const live = snapshot(device)
+    const state = snapshot(device)
+    const live = { state: state.state, rssi: state.rssi, last_seen: state.last_seen }
     if (type === 'cover') data.blinds.push({ ...entry, name: c.name ?? '', channel: c.channel!, remote: c.remote!, enabled: c.enabled!,
-      open_ms: c.open_ms!, close_ms: c.close_ms!, poll_ms: c.poll_ms!, supports_tilt: c.supports_tilt!, movement_mode: device.config.movement_mode ?? 'standard', tilt_mode: device.config.tilt_mode ?? 'preset', ...live, position: device.value })
+      open_ms: c.open_ms!, close_ms: c.close_ms!, poll_ms: c.poll_ms!, supports_tilt: c.supports_tilt!, movement_mode: device.config.movement_mode ?? 'standard', tilt_mode: device.config.tilt_mode ?? 'preset', ...live, ha_state: state.ha_state, position: device.value })
     else if (type === 'light') data.lights.push({ ...entry, name: c.name ?? '', channel: c.channel!, remote: c.remote!, enabled: c.enabled!, dim_ms: c.dim_ms!, ...live, brightness: device.value, is_on: device.value > 0 })
     else data.remotes.push({ address: entry.address, name: entry.name ?? '', updated_at: entry.updated_at })
   }
@@ -239,14 +258,11 @@ function find(value: string, type?: DeviceType): Device {
   if (!d || (type && d.config.device_type !== type)) throw new Error('Unknown device')
   return d
 }
-function upsert(input: DeviceSnapshot, preserveCommands = false): boolean {
-  const c = validateDevice(input)
-  const existing = devices.get(c.dst_address)
+function upsert(input: DeviceSnapshot, partialEdit = false): boolean {
+  const existing = devices.get(address(input.dst_address))
+  const c = validateDevice(input, partialEdit ? existing?.config : undefined)
   if (existing && existing.config.device_type !== c.device_type) throw new Error('Address already belongs to a different device type')
   if (!existing && devices.size >= 48) throw new Error('No free device slot')
-  if (preserveCommands && existing?.config.device_type === 'cover') {
-    for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) c[key] ??= existing.config[key]
-  }
   const d = existing ?? seed(c)
   d.config = { enabled: true, ...c }
   d.updatedAt = Math.max(1, now())
@@ -273,7 +289,7 @@ function removeGroup(id: string) {
   publishedGroups.delete(id); broadcast('group_removed', { id })
 }
 function backup(): ConfigSnapshot {
-  return { snapshot_version: 2, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
+  return { snapshot_version: SNAPSHOT_VERSION, exported_at: now(), exporter: { device: 'lilygo-t-embed', version: '0.0.0-mock' },
     hub: { name_override: nameOverride }, devices: [...devices.values()].map(d => ({ ...d.config })),
     groups: [...groups.values()].map(g => ({ ...g, device_ids: [...g.device_ids] })) }
 }
@@ -285,7 +301,7 @@ function hubName(name: string): boolean {
   return changed
 }
 function restore(s: ConfigSnapshot): ImportResult {
-  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > 2) throw new Error('Unsupported snapshot_version')
+  if (!Number.isInteger(s.snapshot_version) || s.snapshot_version < 1 || s.snapshot_version > SNAPSHOT_VERSION) throw new Error('Unsupported snapshot_version')
   const result: ImportResult = { added: 0, updated: 0, skipped: 0, groups_added: 0, groups_updated: 0, groups_skipped: 0, hub_applied: false, errors: [] }
   if (s.hub.name_override !== undefined) result.hub_applied = hubName(s.hub.name_override)
   s.devices.forEach((d, index) => {
@@ -298,11 +314,21 @@ function restore(s: ConfigSnapshot): ImportResult {
   })
   return result
 }
+let mockDirections = 0
 function learnState(state: LearnInState) {
-  const active = ['programming', 'wait_up', 'confirming_up', 'wait_down', 'confirming_down'].includes(state)
-  learn = { ...learn, state, active, busy: ['programming', 'confirming_up', 'confirming_down'].includes(state) }
+  const busy = ['programming', 'confirming_up', 'confirming_down', 'opening_standby', 'train_p1', 'train_p2', 'train_p3', 'train_up', 'train_down', 'probing', 'acknowledging', 'removing_link'].includes(state)
+  const active = busy || ['wait_standby', 'wait_up', 'wait_down', 'watch_movement', 'verifying'].includes(state)
+  learn = { ...learn, state, active, busy }
   if (!active) { clearTimeout(learnStep); clearTimeout(learnTimeout) }
   broadcast('learn_in_state', learn); log(`Learn-in: ${state}`)
+}
+function mockTraining(steps: LearnInState[]) {
+  const [state, ...rest] = steps
+  learnState(state)
+  if (rest.length) learnStep = setTimeout(() => {
+    if (process.env.MOCK_LEARN_IN_FAILURE === '1') learnState('failed')
+    else mockTraining(rest)
+  }, STEP_MS)
 }
 function learnTransition(pending: LearnInState, next: LearnInState) {
   learnState(pending)
@@ -372,19 +398,43 @@ function handle(ws: WebSocket, m: ClientMessage) {
     case 'set_hub_config': hubName(m.name); break
     case 'export_config': send(ws, 'config_snapshot', backup()); break
     case 'import_config': send(ws, 'import_result', restore(m.snapshot)); break
-    case 'learn_in_start':
+    case 'learn_in_start': {
       if (learn.active) throw new Error('Learn-in already active')
       if (m.session_timeout_ms !== undefined && (m.session_timeout_ms <= 0 || m.session_timeout_ms > 0x7fffffff)) throw new Error('Invalid session timeout')
-      learn = { ...learn, src_address: address(m.src_address), channel: m.channel }
-      learnTransition('programming', 'wait_up')
+      const mode = m.mode ?? 'power_cycle'
+      if (mode !== 'power_cycle') {
+        if (address(m.src_address ?? '0x000001') !== '0x000001' || !m.receiver_address || address(m.receiver_address) === '0x000000') throw new Error('Select the gateway source and a receiver')
+        if (mode === 'auto_pair' && (!m.remote_channel || !m.remote_address || ['0x000000', '0x000001'].includes(address(m.remote_address)))) throw new Error('Select the trained remote and channel')
+        if (mode === 'remove_link' || mode === 'open_standby') {
+          const d = devices.get(address(m.receiver_address))?.config
+          if (!m.allow_unsaved_link && !(d?.device_type === 'cover' && (d.links ?? []).some(link => address(link.src_address) === '0x000001' && link.channel === m.channel))) throw new Error('Select a saved gateway link')
+          if (mode === 'remove_link' && !m.confirm_all_receivers) throw new Error('Confirm the affected receivers')
+        }
+      }
+      learn = { state: 'idle', active: false, busy: false, src_address: address(m.src_address ?? '0x000001'), channel: m.channel, mode, receiver_address: m.receiver_address }
+      mockDirections = 0
+      if (mode === 'auto_pair') mockTraining(['opening_standby', 'wait_standby', 'train_p1', 'train_p2', 'train_p3', 'watch_movement'])
+      else if (mode === 'train') mockTraining(['train_p1', 'train_p2', 'train_p3', 'watch_movement'])
+      else if (mode === 'open_standby') mockTraining(['opening_standby', 'standby_sent'])
+      else if (mode === 'remove_link') mockTraining(['removing_link', 'removal_sent'])
+      else learnTransition('programming', 'wait_up')
       learnTimeout = setTimeout(() => learnState('timed_out'), m.session_timeout_ms ?? 300000)
       break
+    }
     case 'learn_in_confirm_up':
+    case 'learn_in_confirm_down':
+      if (learn.state === 'watch_movement' || learn.state === 'verifying') {
+        const up = m.type === 'learn_in_confirm_up'
+        mockDirections |= up ? 1 : 2
+        mockTraining(mockDirections === 3 ? [up ? 'train_up' : 'train_down', 'probing', 'verifying'] : [up ? 'train_up' : 'train_down', 'watch_movement'])
+        break
+      }
+      if (m.type === 'learn_in_confirm_down') {
+        if (learn.state !== 'wait_down') throw new Error('Learn-in is not waiting for down confirmation')
+        learnTransition('confirming_down', 'complete'); break
+      }
       if (learn.state !== 'wait_up') throw new Error('Learn-in is not waiting for up confirmation')
       learnTransition('confirming_up', 'wait_down'); break
-    case 'learn_in_confirm_down':
-      if (learn.state !== 'wait_down') throw new Error('Learn-in is not waiting for down confirmation')
-      learnTransition('confirming_down', 'complete'); break
     case 'learn_in_cancel': if (learn.active) learnState('cancelled'); else send(ws, 'learn_in_state', learn); break
     case 'restart':
       restarting = true; log('Restarting gateway')
