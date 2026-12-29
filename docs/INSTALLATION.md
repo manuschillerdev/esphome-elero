@@ -31,6 +31,8 @@ This guide walks you through the complete setup of the Elero component step by s
 
 > **Tip:** 868 MHz CC1101 modules have significantly better range than 433 MHz. Use 868 MHz if possible.
 
+> **Hardware compatibility note (ProLine 2 vs. first-generation ProLine):** `esphome-elero` targets Elero's bidirectional 868 MHz **ProLine 2** protocol. Older unidirectional first-generation ProLine units (for example, `Revio-868` `28 400.0001` paired with `VarioTel Plus` `28 250.0001`) do not answer ProLine 2 bidirectional learn-in frames. Before troubleshooting RF wiring, check the housing article suffix: `.0006` revisions such as `Revio-868` (`28 400.0006`), `Revio-868 P` (`28 410.0006`), and `Revio-868 SW` (`28 415.0006`) support bidirectional ProLine 2 (and Elero's `Protero-868` sensor documentation specifies `ab Vers. V12` on `Revio-868` for bidirectional pairing).
+
 ### Tools
 
 - Computer with a USB port
