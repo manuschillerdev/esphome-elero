@@ -14,7 +14,10 @@ namespace {
 
 [[nodiscard]] bool IsRxReadyForOperation(uint8_t mode, uint8_t irq1,
                                          uint8_t irq2) {
-  return mode == sx1276::MODE_RX && (irq1 & sx1276::IRQ1_PLL_LOCK) &&
+  // With a preamble trigger the chip reports FS_RX until a preamble arrives,
+  // so an idle receiver reads 0x04, not 0x05.
+  const bool receiving = mode == sx1276::MODE_RX || mode == sx1276::MODE_FS_RX;
+  return receiving && (irq1 & sx1276::IRQ1_PLL_LOCK) &&
          !(irq2 & sx1276::IRQ2_FIFO_OVERRUN);
 }
 
@@ -144,9 +147,35 @@ bool Sx1276Driver::has_data() {
   if (this->rx_capture_active_) return true;
   // DIO0 signals PayloadReady only. Poll SyncAddressMatch to capture short
   // frames too, without requiring another board-specific interrupt pin.
-  return (this->read_reg_(sx1276::REG_IRQ_FLAGS1) & sx1276::IRQ1_SYNC_ADDRESS_MATCH) ||
-         (this->read_reg_(sx1276::REG_IRQ_FLAGS2) &
-          (sx1276::IRQ2_PAYLOAD_READY | sx1276::IRQ2_FIFO_OVERRUN));
+  const uint8_t irq1 = this->read_reg_(sx1276::REG_IRQ_FLAGS1);
+  if ((irq1 & sx1276::IRQ1_SYNC_ADDRESS_MATCH) ||
+      (this->read_reg_(sx1276::REG_IRQ_FLAGS2) &
+       (sx1276::IRQ2_PAYLOAD_READY | sx1276::IRQ2_FIFO_OVERRUN))) {
+    this->preamble_seen_ = false;
+    return true;
+  }
+  this->rearm_after_false_preamble_(irq1);
+  return false;
+}
+
+void Sx1276Driver::rearm_after_false_preamble_(uint8_t irq1) {
+  if (!(irq1 & sx1276::IRQ1_PREAMBLE_DETECT)) {
+    this->preamble_seen_ = false;
+    return;
+  }
+  const uint32_t now = millis();
+  if (!this->preamble_seen_) {
+    this->preamble_seen_ = true;
+    this->preamble_seen_ms_ = now;
+    return;
+  }
+  if (now - this->preamble_seen_ms_ < PREAMBLE_HOLD_MS) return;
+  // Noise taken as a preamble: the flag stays set and AGC/AFC stay frozen on
+  // the noise, so the receiver is deaf until RX is entered again.
+  this->preamble_seen_ = false;
+  ++this->false_preambles_;
+  if (this->set_standby_()) this->restore_rx_();
+  else this->recover();
 }
 
 size_t Sx1276Driver::read_fifo(uint8_t *buf, size_t max_len) {
@@ -208,7 +237,8 @@ RadioHealth Sx1276Driver::check_health() {
   uint8_t irq2 = this->read_reg_(sx1276::REG_IRQ_FLAGS2);
   uint8_t current_mode = opmode & sx1276::MODE_MASK;
 
-  ESP_LOGD(TAG, "health: mode=0x%02x irq1=0x%02x irq2=0x%02x", current_mode, irq1, irq2);
+  ESP_LOGD(TAG, "health: mode=0x%02x irq1=0x%02x irq2=0x%02x false_preambles=%" PRIu32,
+           current_mode, irq1, irq2, this->false_preambles_);
 
   // Check for FIFO overrun
   if (irq2 & sx1276::IRQ2_FIFO_OVERRUN) {
@@ -491,6 +521,7 @@ bool Sx1276Driver::wait_rx_ready_() {
 
 void Sx1276Driver::set_rx_() {
   this->rx_capture_active_ = false;
+  this->preamble_seen_ = false;
   this->set_mode_(sx1276::MODE_RX);
 }
 
@@ -516,6 +547,8 @@ void Sx1276Driver::configure_fsk_() {
   // ── RX config ───��─────────────────────────────────────────────────────
   // AgcAutoOn=1, AfcAutoOn=1, RxTrigger=PreambleDetect (110)
   this->write_reg_(sx1276::REG_RX_CONFIG, 0x1E);
+  // AfcAutoClearOn=1: do not add a new correction to the previous one
+  this->write_reg_(sx1276::REG_AFC_FEI, 0x01);
 
   // ── RSSI config: 16-sample smoothing ──────────────────────────────────
   this->write_reg_(sx1276::REG_RSSI_CONFIG, 0x03);

@@ -256,6 +256,14 @@ class Sx1276Driver : public RadioDriver,
   uint32_t rx_capture_started_ms_{0};
   uint8_t rx_capture_rssi_{0};
   static constexpr uint32_t RX_CAPTURE_MS = 8;
+
+  // Rest of the preamble (12 bytes) and sync word (4 bytes) take under 2ms.
+  static constexpr uint32_t PREAMBLE_HOLD_MS = 4;
+  bool preamble_seen_{false};
+  uint32_t preamble_seen_ms_{0};
+  uint32_t false_preambles_{0};
+  void rearm_after_false_preamble_(uint8_t irq1);
+
   // ── SPI primitives ─────────────────────────────────────────────────────────
 
   void write_reg_(uint8_t addr, uint8_t val);
