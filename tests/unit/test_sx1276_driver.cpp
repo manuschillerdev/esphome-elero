@@ -94,6 +94,9 @@ class Sx1276RegisterModel {
   unsigned version_reads{0};
   unsigned lock_after{2};
   bool standby_ready{true};
+  bool idle_reads_fs_rx{false};
+  uint8_t rx_flags{0};
+  unsigned rx_entries{0};
 
   uint8_t transfer(uint8_t value) {
     if (!data_byte_) {
@@ -106,15 +109,17 @@ class Sx1276RegisterModel {
     if (address_ & sx1276::SPI_WRITE) {
       if (address == sx1276::REG_OP_MODE) {
         mode = value & sx1276::MODE_MASK;
-        if (mode == sx1276::MODE_RX) rx_polls = 0;
+        if (mode == sx1276::MODE_RX) { rx_polls = 0; ++rx_entries; }
       }
       return 0;
     }
     if (address == sx1276::REG_VERSION) { ++version_reads; return sx1276::EXPECTED_VERSION; }
-    if (address == sx1276::REG_OP_MODE) return mode;
+    if (address == sx1276::REG_OP_MODE) {
+      return idle_reads_fs_rx && mode == sx1276::MODE_RX ? sx1276::MODE_FS_RX : mode;
+    }
     if (address == sx1276::REG_IRQ_FLAGS1) {
       if (mode == sx1276::MODE_RX) {
-        return sx1276::IRQ1_MODE_READY |
+        return sx1276::IRQ1_MODE_READY | rx_flags |
                (++rx_polls >= lock_after ? sx1276::IRQ1_PLL_LOCK : 0);
       }
       return standby_ready ? sx1276::IRQ1_MODE_READY : 0;
@@ -132,6 +137,44 @@ TEST_F(RadioDriverTest, Sx1276InitWaitsForPllLock) {
   Sx1276Driver driver;
   EXPECT_TRUE(driver.init());
   EXPECT_EQ(radio.rx_polls, 2u);
+}
+
+TEST_F(RadioDriverTest, Sx1276InitAcceptsIdleReceiverReportingFsRx) {
+  Sx1276RegisterModel radio;
+  radio.idle_reads_fs_rx = true;
+  esphome::spi::test_support::transfer_handler = [&](uint8_t value) { return radio.transfer(value); };
+  Sx1276Driver driver;
+  EXPECT_TRUE(driver.init());
+}
+
+TEST_F(RadioDriverTest, Sx1276RearmsAfterPreambleWithoutSync) {
+  Sx1276RegisterModel radio;
+  esphome::spi::test_support::transfer_handler = [&](uint8_t value) { return radio.transfer(value); };
+  Sx1276Driver driver;
+  ASSERT_TRUE(driver.init());
+  const unsigned entries = radio.rx_entries;
+  radio.rx_flags = sx1276::IRQ1_PREAMBLE_DETECT;
+  EXPECT_FALSE(driver.has_data());
+  time_.advance(3);
+  EXPECT_FALSE(driver.has_data());
+  EXPECT_EQ(radio.rx_entries, entries); // A real sync word may still follow.
+  time_.advance(1);
+  EXPECT_FALSE(driver.has_data());
+  EXPECT_EQ(radio.rx_entries, entries + 1);
+}
+
+TEST_F(RadioDriverTest, Sx1276DoesNotRearmOncePreambleLeadsToSync) {
+  Sx1276RegisterModel radio;
+  esphome::spi::test_support::transfer_handler = [&](uint8_t value) { return radio.transfer(value); };
+  Sx1276Driver driver;
+  ASSERT_TRUE(driver.init());
+  const unsigned entries = radio.rx_entries;
+  radio.rx_flags = sx1276::IRQ1_PREAMBLE_DETECT;
+  EXPECT_FALSE(driver.has_data());
+  time_.advance(10);
+  radio.rx_flags |= sx1276::IRQ1_SYNC_ADDRESS_MATCH;
+  EXPECT_TRUE(driver.has_data());
+  EXPECT_EQ(radio.rx_entries, entries);
 }
 
 TEST_F(RadioDriverTest, Sx1276RecoveryAllowsPllToSettleWithoutReset) {
