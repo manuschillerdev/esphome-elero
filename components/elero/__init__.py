@@ -35,6 +35,7 @@ CONF_BUSY_PIN = "busy_pin"
 CONF_RST_PIN = "rst_pin"
 CONF_RF_SWITCH = "rf_switch"
 CONF_PA_POWER = "pa_power"
+CONF_RSSI_THRESHOLD = "rssi_threshold"
 CONF_TCXO_VOLTAGE = "tcxo_voltage"
 CONF_FEM_PA_PIN = "fem_pa_pin"
 CONF_FEM_POWER_PIN = "fem_power_pin"
@@ -68,6 +69,8 @@ def _validate_sx1276_pins(config):
             raise cv.Invalid(f"SX1276 RFO supports min -1 dBm (got {pa}).")
         if pa > 20:
             raise cv.Invalid(f"SX1276 supports max +20 dBm (got {pa}). Use pa_power: 20 for maximum output.")
+    elif CONF_RSSI_THRESHOLD in config:
+        raise cv.Invalid(f"'{CONF_RSSI_THRESHOLD}' is only supported for SX1276 radio")
     return config
 
 
@@ -95,6 +98,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_RF_SWITCH, default=False): cv.boolean,
             # Schema max=22 for SX1262; SX1276 validator narrows to max=20
             cv.Optional(CONF_PA_POWER): cv.int_range(min=-3, max=22),
+            # SX1276-specific FSK RX RSSI trigger threshold in dBm (default: -85)
+            cv.Optional(CONF_RSSI_THRESHOLD): cv.int_range(min=-127, max=0),
             cv.Optional(CONF_TCXO_VOLTAGE): cv.float_range(min=1.6, max=3.3),
         }
     )
@@ -160,6 +165,10 @@ async def to_code(config):
 
         # PA power (SX1276 default: +17 dBm on PA_BOOST)
         cg.add(driver.set_pa_power(config.get(CONF_PA_POWER, 17)))
+
+        # FSK RX RSSI trigger threshold (SX1276 default: -85 dBm)
+        if CONF_RSSI_THRESHOLD in config:
+            cg.add(driver.set_rssi_threshold_dbm(config[CONF_RSSI_THRESHOLD]))
     else:
         # CC1101 driver (default)
         driver = cg.new_Pvariable(config[CONF_DRIVER_ID])

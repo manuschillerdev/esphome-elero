@@ -178,11 +178,20 @@ constexpr uint8_t ELERO_FDEV_MSB = 0x02;
 constexpr uint8_t ELERO_FDEV_LSB = 0x3C;
 
 // RX bandwidth: must be >= 2*fdev + bitrate = 2*34912 + 76800 = 146.6 kHz
-// Mant=20 (01), Exp=2 → 32e6 / (20 * 2^(2+2)) = 32e6 / 320 = 100 kHz SSB = 200 kHz DSB
-constexpr uint8_t ELERO_RX_BW = 0x12;   // Mant=20(01), Exp=2 → 100kHz SSB = 200kHz DSB
+// RegRxBw bits [4:3]=Mant (00=16, 01=20, 10=24), bits [2:0]=Exp
+// Mant=20 (01 -> 0x08), Exp=2 -> 32e6 / (20 * 2^(2+2)) = 100 kHz SSB = 200 kHz DSB
+constexpr uint8_t ELERO_RX_BW = 0x0A;   // Mant=20(01), Exp=2 -> 100kHz SSB = 200kHz DSB
 
 // AFC bandwidth — wider than RX for initial acquisition
-constexpr uint8_t ELERO_AFC_BW = 0x0A;  // Mant=16(00), Exp=2 → 32M/(16*16) = 125kHz SSB = 250kHz DSB
+// Mant=16 (00 -> 0x00), Exp=2 -> 32e6 / (16 * 2^(2+2)) = 125 kHz SSB = 250 kHz DSB
+constexpr uint8_t ELERO_AFC_BW = 0x02;  // Mant=16(00), Exp=2 -> 125kHz SSB = 250kHz DSB
+
+// RX config: AfcAutoOn=1, AgcAutoOn=1, RxTrigger=001 (RSSI)
+constexpr uint8_t RX_CONFIG_RSSI_TRIGGER = 0x19;
+constexpr uint8_t RX_CONFIG_RESTART_NO_PLL = 0x40;
+constexpr uint8_t AFC_AUTO_CLEAR_ON = 0x01;
+// Default RSSI threshold: -85 dBm (0xAA = 170 -> -170/2 dBm)
+constexpr int8_t DEFAULT_RSSI_THRESHOLD_DBM = -85;
 
 // FIFO size
 constexpr uint8_t FIFO_SIZE = 64;
@@ -244,6 +253,7 @@ class Sx1276Driver : public RadioDriver,
   // ── SX1276-specific option setters ─────────────────────────────────────────
 
   void set_pa_power(int8_t power) { pa_power_ = power; }
+  void set_rssi_threshold_dbm(int8_t dbm) { rssi_threshold_dbm_ = dbm; }
 
   // ── Diagnostics ────────────────────────────────────────────────────────────
 
@@ -283,6 +293,7 @@ class Sx1276Driver : public RadioDriver,
   // ── Frequency conversion ───────────────────────────────────────────────────
 
   uint32_t freq_reg_from_cc1101_regs_() const;
+  uint8_t rssi_thresh_reg_() const;
 
   // ── SemtechTxFsmOwner hooks ────────────────────────────────────────────────
 
@@ -319,10 +330,13 @@ class Sx1276Driver : public RadioDriver,
   // ── Options ────────────────────────────────────────────────────────────────
 
   int8_t pa_power_{17};  ///< PA output power in dBm (default max for PA_BOOST without DAC)
+  int8_t rssi_threshold_dbm_{sx1276::DEFAULT_RSSI_THRESHOLD_DBM};  ///< FSK RX RSSI trigger threshold (dBm)
 
   // ── Health check state ─────────────────────────────────────────────────────
 
   uint32_t last_radio_check_ms_{0};
+  uint32_t rx_trigger_started_ms_{0};
+  static constexpr uint32_t RX_TRIGGER_STALE_MS = 20;
 
   // ── Stats (atomic — incremented on Core 0, read from Core 1) ───────────────
 

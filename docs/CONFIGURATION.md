@@ -78,6 +78,7 @@ elero:
 |---|---|---|---|---|
 | `rst_pin` | GPIO pin (output) | Yes | - | SX1276 reset pin |
 | `pa_power` | Integer (-1 to 20) | No | `17` | TX output power in dBm |
+| `rssi_threshold` | Integer (-127 to 0) | No | `-85` | FSK RX RSSI trigger threshold in dBm; lower for distant shutters, raise if ambient noise triggers restarts |
 
 ```yaml
 elero:
@@ -86,6 +87,7 @@ elero:
   irq_pin: GPIO26      # DIO0
   rst_pin: GPIO23
   pa_power: 17
+  rssi_threshold: -85  # optional; try -92 to -95 for distant shutters
 ```
 
 ### Frequency Variants
