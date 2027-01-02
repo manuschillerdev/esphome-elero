@@ -44,6 +44,7 @@ elero:
   irq_pin: GPIO26      # DIO0
   rst_pin: GPIO23
   pa_power: 17          # +17 dBm (PA_BOOST), max +20 dBm
+  rssi_threshold: -85   # FSK RX trigger threshold in dBm (lower for distant shutters)
 ```
 
 ## Notes

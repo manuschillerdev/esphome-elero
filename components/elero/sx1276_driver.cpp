@@ -14,8 +14,9 @@ namespace {
 
 [[nodiscard]] bool IsRxReadyForOperation(uint8_t mode, uint8_t irq1,
                                          uint8_t irq2) {
-  return mode == sx1276::MODE_RX && (irq1 & sx1276::IRQ1_PLL_LOCK) &&
-         !(irq2 & sx1276::IRQ2_FIFO_OVERRUN);
+  const bool in_rx = (mode == sx1276::MODE_RX || mode == sx1276::MODE_FS_RX);
+  const bool ready = (irq1 & (sx1276::IRQ1_PLL_LOCK | sx1276::IRQ1_RX_READY)) != 0;
+  return in_rx && ready && !(irq2 & sx1276::IRQ2_FIFO_OVERRUN);
 }
 
 }  // namespace
@@ -28,8 +29,10 @@ bool Sx1276Driver::init() {
   // Hardware reset via RST pin
   this->reset();
 
-  // Must enter sleep mode to switch to FSK (LongRangeMode can only be set in sleep).
-  // Write 0x00: sleep + FSK mode (bit 7 = 0 for FSK, bits 2:0 = 000 for sleep).
+  // Must enter sleep mode to switch to FSK and clear LowFrequencyModeOn (HF band).
+  // Write 0x00 twice: first to enter sleep, second while in sleep so mode bits latch.
+  this->write_reg_(sx1276::REG_OP_MODE, sx1276::MODE_SLEEP);
+  delay(2);
   this->write_reg_(sx1276::REG_OP_MODE, sx1276::MODE_SLEEP);
   delay(10);
 
@@ -144,9 +147,36 @@ bool Sx1276Driver::has_data() {
   if (this->rx_capture_active_) return true;
   // DIO0 signals PayloadReady only. Poll SyncAddressMatch to capture short
   // frames too, without requiring another board-specific interrupt pin.
-  return (this->read_reg_(sx1276::REG_IRQ_FLAGS1) & sx1276::IRQ1_SYNC_ADDRESS_MATCH) ||
-         (this->read_reg_(sx1276::REG_IRQ_FLAGS2) &
-          (sx1276::IRQ2_PAYLOAD_READY | sx1276::IRQ2_FIFO_OVERRUN));
+  const uint8_t irq1 = this->read_reg_(sx1276::REG_IRQ_FLAGS1);
+  const uint8_t irq2 = this->read_reg_(sx1276::REG_IRQ_FLAGS2);
+  if ((irq1 & sx1276::IRQ1_SYNC_ADDRESS_MATCH) ||
+      (irq2 & (sx1276::IRQ2_PAYLOAD_READY | sx1276::IRQ2_FIFO_OVERRUN))) {
+    this->rx_trigger_started_ms_ = 0;
+    return true;
+  }
+
+  // Prevent SX1276 FSK AFC/RSSI lockup: if RSSI/preamble triggered without
+  // SyncAddressMatch within RX_TRIGGER_STALE_MS, re-arm RX and clear AFC.
+  const uint32_t now = millis();
+  bool need_restart = (irq1 & sx1276::IRQ1_TIMEOUT) != 0;
+  if (irq1 & (sx1276::IRQ1_PREAMBLE_DETECT | sx1276::IRQ1_RSSI)) {
+    if (this->rx_trigger_started_ms_ == 0) {
+      this->rx_trigger_started_ms_ = now;
+    } else if (now - this->rx_trigger_started_ms_ > RX_TRIGGER_STALE_MS) {
+      need_restart = true;
+    }
+  } else {
+    this->rx_trigger_started_ms_ = 0;
+  }
+
+  if (need_restart) {
+    this->rx_trigger_started_ms_ = 0;
+    this->write_reg_(sx1276::REG_IRQ_FLAGS1,
+                     sx1276::IRQ1_TIMEOUT | sx1276::IRQ1_PREAMBLE_DETECT | sx1276::IRQ1_RSSI);
+    this->write_reg_(sx1276::REG_RX_CONFIG,
+                     sx1276::RX_CONFIG_RSSI_TRIGGER | sx1276::RX_CONFIG_RESTART_NO_PLL);
+  }
+  return false;
 }
 
 size_t Sx1276Driver::read_fifo(uint8_t *buf, size_t max_len) {
@@ -185,7 +215,12 @@ size_t Sx1276Driver::read_fifo(uint8_t *buf, size_t max_len) {
   this->restore_rx_();
   cc1101_pn9_whiten(raw, count);
   if (!cc1101_frame_valid(raw, count)) {
-    ESP_LOGD(TAG, "RX frame rejected: invalid length or CRC");
+#ifdef ESPHOME_LOG_HAS_DEBUG
+    char hex[format_hex_pretty_size(sizeof(raw))];
+    ESP_LOGD(TAG, "RX frame rejected (%u bytes, rssi=-%.1fdBm): %s",
+             static_cast<unsigned>(count), rssi / 2.0f,
+             format_hex_pretty_to(hex, raw, count, '.'));
+#endif
     return 0;
   }
   const size_t total = raw[0] + 3u;
@@ -206,9 +241,14 @@ RadioHealth Sx1276Driver::check_health() {
   uint8_t opmode = this->read_reg_(sx1276::REG_OP_MODE);
   uint8_t irq1 = this->read_reg_(sx1276::REG_IRQ_FLAGS1);
   uint8_t irq2 = this->read_reg_(sx1276::REG_IRQ_FLAGS2);
+  uint8_t rssi_raw = this->read_reg_(sx1276::REG_RSSI_VALUE);
+  int16_t afc_raw = static_cast<int16_t>(
+      (static_cast<uint16_t>(this->read_reg_(sx1276::REG_AFC_MSB)) << 8) |
+      this->read_reg_(sx1276::REG_AFC_LSB));
   uint8_t current_mode = opmode & sx1276::MODE_MASK;
 
-  ESP_LOGD(TAG, "health: mode=0x%02x irq1=0x%02x irq2=0x%02x", current_mode, irq1, irq2);
+  ESP_LOGD(TAG, "health: mode=0x%02x irq1=0x%02x irq2=0x%02x rssi=-%.1fdBm afc=%dHz",
+           current_mode, irq1, irq2, rssi_raw / 2.0f, static_cast<int>(afc_raw * 61));
 
   // Check for FIFO overrun
   if (irq2 & sx1276::IRQ2_FIFO_OVERRUN) {
@@ -216,11 +256,11 @@ RadioHealth Sx1276Driver::check_health() {
     return RadioHealth::FIFO_OVERFLOW;
   }
 
-  // RX with PLL locked — healthy
+  // RX with PLL locked / RxReady — healthy
   if (current_mode == sx1276::MODE_RX) {
-    if (!(irq1 & sx1276::IRQ1_PLL_LOCK)) {
+    if (!(irq1 & (sx1276::IRQ1_PLL_LOCK | sx1276::IRQ1_RX_READY))) {
       // PLL lost lock while in RX mode — radio is deaf until recovery.
-      ESP_LOGW(TAG, "Radio watchdog: PLL lock lost in RX mode");
+      ESP_LOGW(TAG, "Radio watchdog: PLL lock lost in RX mode (irq1=0x%02x)", irq1);
       return RadioHealth::STUCK;
     }
     return RadioHealth::OK;
@@ -409,6 +449,8 @@ void Sx1276Driver::dump_config() {
   ESP_LOGCONFIG(TAG, "  freq2: 0x%02x, freq1: 0x%02x, freq0: 0x%02x",
                 this->freq2_, this->freq1_, this->freq0_);
   ESP_LOGCONFIG(TAG, "  PA power: %d dBm", this->pa_power_);
+  ESP_LOGCONFIG(TAG, "  RSSI threshold: %d dBm (reg=0x%02x)",
+                this->rssi_threshold_dbm_, this->rssi_thresh_reg_());
   LOG_PIN("  RST Pin: ", this->rst_pin_);
 }
 
@@ -476,21 +518,29 @@ bool Sx1276Driver::set_standby_() {
 
 bool Sx1276Driver::wait_rx_ready_() {
   const uint32_t start = millis();
+  uint8_t opmode = 0;
+  uint8_t irq1 = 0;
+  uint8_t irq2 = 0;
   for (unsigned poll = 0; poll < RX_READY_TIMEOUT_MS * 10u; ++poll) {
-    const uint8_t mode = this->read_reg_(sx1276::REG_OP_MODE) & sx1276::MODE_MASK;
-    const uint8_t irq1 = this->read_reg_(sx1276::REG_IRQ_FLAGS1);
-    const uint8_t irq2 = this->read_reg_(sx1276::REG_IRQ_FLAGS2);
-    if (IsRxReadyForOperation(mode, irq1, irq2)) return true;
+    opmode = this->read_reg_(sx1276::REG_OP_MODE);
+    const uint8_t mode = opmode & sx1276::MODE_MASK;
+    irq1 = this->read_reg_(sx1276::REG_IRQ_FLAGS1);
+    irq2 = this->read_reg_(sx1276::REG_IRQ_FLAGS2);
+    if (IsRxReadyForOperation(mode, irq1, irq2)) {
+      ESP_LOGD(TAG, "RX ready: opmode=0x%02x irq1=0x%02x irq2=0x%02x", opmode, irq1, irq2);
+      return true;
+    }
     if (irq2 & sx1276::IRQ2_FIFO_OVERRUN) break;
     if (millis() - start >= RX_READY_TIMEOUT_MS) break;
     delay_microseconds_safe(100);
   }
-  ESP_LOGW(TAG, "RX readiness timeout");
+  ESP_LOGW(TAG, "RX readiness timeout: opmode=0x%02x irq1=0x%02x irq2=0x%02x", opmode, irq1, irq2);
   return false;
 }
 
 void Sx1276Driver::set_rx_() {
   this->rx_capture_active_ = false;
+  this->rx_trigger_started_ms_ = 0;
   this->set_mode_(sx1276::MODE_RX);
 }
 
@@ -514,11 +564,14 @@ void Sx1276Driver::configure_fsk_() {
   this->write_reg_(sx1276::REG_AFC_BW, sx1276::ELERO_AFC_BW);
 
   // ── RX config ───��─────────────────────────────────────────────────────
-  // AgcAutoOn=1, AfcAutoOn=1, RxTrigger=PreambleDetect (110)
-  this->write_reg_(sx1276::REG_RX_CONFIG, 0x1E);
+  // AfcAutoClearOn=1 so AFC clears cleanly on each RX restart
+  this->write_reg_(sx1276::REG_AFC_FEI, sx1276::AFC_AUTO_CLEAR_ON);
+  // AgcAutoOn=1, AfcAutoOn=1, RxTrigger=Rssi (001) — avoids PreambleDetect gating/lockup
+  this->write_reg_(sx1276::REG_RX_CONFIG, sx1276::RX_CONFIG_RSSI_TRIGGER);
 
   // ── RSSI config: 16-sample smoothing ──────────────────────────────────
   this->write_reg_(sx1276::REG_RSSI_CONFIG, 0x03);
+  this->write_reg_(sx1276::REG_RSSI_THRESH, this->rssi_thresh_reg_());
 
   // ── LNA: max gain, LNA boost for HF band ─────���───────────────────────
   this->write_reg_(sx1276::REG_LNA, 0x23);
@@ -527,8 +580,10 @@ void Sx1276Driver::configure_fsk_() {
   this->write_reg_(sx1276::REG_PREAMBLE_MSB, 0x00);
   this->write_reg_(sx1276::REG_PREAMBLE_LSB, 0x0C);
 
-  // ── Preamble detector: ON, 2-byte, 10 chips tolerance ────────────────
-  this->write_reg_(sx1276::REG_PREAMBLE_DETECT, 0xAA);
+  // Disable hardware preamble detector so sync-word correlator always sees D3 91 D3 91
+  this->write_reg_(sx1276::REG_PREAMBLE_DETECT, 0x00);
+  // Clear TimeoutSignalSync (using RSSI trigger + software 20ms re-arm)
+  this->write_reg_(sx1276::REG_RX_TIMEOUT3, 0x00);
 
   // ── Sync word config ──��───────────────────────────────────────────────
   // AutoRestartRxMode=00 (software rearm after capture), PreamblePolarity=0xAA, SyncOn=1, SyncSize=3 (4 bytes)
@@ -624,6 +679,13 @@ uint32_t Sx1276Driver::freq_reg_from_cc1101_regs_() const {
                           (static_cast<uint32_t>(this->freq1_) << 8) |
                           static_cast<uint32_t>(this->freq0_);
   return static_cast<uint32_t>((static_cast<uint64_t>(cc1101_freq) * 13ULL) / 2ULL);
+}
+
+uint8_t Sx1276Driver::rssi_thresh_reg_() const {
+  const int raw = -2 * static_cast<int>(this->rssi_threshold_dbm_);
+  if (raw <= 0) return 0x00;
+  if (raw >= 0xFF) return 0xFF;
+  return static_cast<uint8_t>(raw);
 }
 
 }  // namespace elero

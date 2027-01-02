@@ -80,7 +80,8 @@ TEST_F(RadioDriverTest, Sx1276FastReplyProvesPostTxRxReadiness) {
 
 TEST_F(RadioDriverTest, ReviewInitMustRejectReceiverNotReady) {
   Sx1276Driver driver;
-  esphome::spi::test_support::transfer_bytes = {0,0, 0,0x12, 0,0, 0,0, 0,0x80, 0,sx1276::MODE_STANDBY};
+  esphome::spi::test_support::transfer_bytes = {
+      0,0, 0,0, 0,0x12, 0,0, 0,0, 0,0x80, 0,sx1276::MODE_STANDBY};
   // Valid version and initial standby readiness; final RX mode/readiness reads zero.
   EXPECT_FALSE(driver.init());
 }
@@ -90,6 +91,7 @@ TEST_F(RadioDriverTest, ReviewInitMustRejectReceiverNotReady) {
 class Sx1276RegisterModel {
  public:
   uint8_t mode{sx1276::MODE_STANDBY};
+  uint8_t reported_rx_mode{sx1276::MODE_RX};
   unsigned rx_polls{0};
   unsigned version_reads{0};
   unsigned lock_after{2};
@@ -111,7 +113,7 @@ class Sx1276RegisterModel {
       return 0;
     }
     if (address == sx1276::REG_VERSION) { ++version_reads; return sx1276::EXPECTED_VERSION; }
-    if (address == sx1276::REG_OP_MODE) return mode;
+    if (address == sx1276::REG_OP_MODE) return mode == sx1276::MODE_RX ? reported_rx_mode : mode;
     if (address == sx1276::REG_IRQ_FLAGS1) {
       if (mode == sx1276::MODE_RX) {
         return sx1276::IRQ1_MODE_READY |
@@ -132,6 +134,50 @@ TEST_F(RadioDriverTest, Sx1276InitWaitsForPllLock) {
   Sx1276Driver driver;
   EXPECT_TRUE(driver.init());
   EXPECT_EQ(radio.rx_polls, 2u);
+}
+
+TEST_F(RadioDriverTest, Sx1276InitAcceptsFsRxWithPllLock) {
+  Sx1276RegisterModel radio;
+  radio.reported_rx_mode = sx1276::MODE_FS_RX;
+  esphome::spi::test_support::transfer_handler = [&](uint8_t value) { return radio.transfer(value); };
+  Sx1276Driver driver;
+  EXPECT_TRUE(driver.init());
+  EXPECT_EQ(radio.rx_polls, 2u);
+}
+
+TEST_F(RadioDriverTest, Sx1276RestartsRxAfterStaleRssiTrigger) {
+  Sx1276Driver driver;
+  auto &responses = esphome::spi::test_support::transfer_bytes;
+  // First poll sees RSSI set without SyncAddressMatch — starts stale timer.
+  responses = {0, sx1276::IRQ1_RSSI, 0, sx1276::IRQ2_FIFO_EMPTY};
+  EXPECT_FALSE(driver.has_data());
+  // After >20 ms with RSSI still set and no sync, has_data() restarts RX.
+  time_.advance(21);
+  esphome::spi::test_support::writes.clear();
+  responses = {0, sx1276::IRQ1_RSSI, 0, sx1276::IRQ2_FIFO_EMPTY};
+  EXPECT_FALSE(driver.has_data());
+  const uint8_t restart_write[] = {
+      static_cast<uint8_t>(sx1276::REG_RX_CONFIG | sx1276::SPI_WRITE),
+      static_cast<uint8_t>(sx1276::RX_CONFIG_RSSI_TRIGGER | sx1276::RX_CONFIG_RESTART_NO_PLL),
+  };
+  const auto &writes = esphome::spi::test_support::writes;
+  EXPECT_NE(std::search(writes.begin(), writes.end(), std::begin(restart_write), std::end(restart_write)),
+            writes.end());
+}
+
+TEST_F(RadioDriverTest, Sx1276ConfiguresCustomRssiThreshold) {
+  Sx1276RegisterModel radio;
+  esphome::spi::test_support::transfer_handler = [&](uint8_t value) { return radio.transfer(value); };
+  Sx1276Driver driver;
+  driver.set_rssi_threshold_dbm(-95);
+  EXPECT_TRUE(driver.init());
+  const uint8_t thresh_write[] = {
+      static_cast<uint8_t>(sx1276::REG_RSSI_THRESH | sx1276::SPI_WRITE),
+      0xBE,  // -95 dBm -> 190 = 0xBE
+  };
+  const auto &writes = esphome::spi::test_support::writes;
+  EXPECT_NE(std::search(writes.begin(), writes.end(), std::begin(thresh_write), std::end(thresh_write)),
+            writes.end());
 }
 
 TEST_F(RadioDriverTest, Sx1276RecoveryAllowsPllToSettleWithoutReset) {

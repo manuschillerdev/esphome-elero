@@ -9,10 +9,13 @@ from elero import (
     CONF_BUSY_PIN,
     CONF_GDO0_PIN,
     CONF_IRQ_PIN,
+    CONF_PA_POWER,
     CONF_RADIO,
+    CONF_RSSI_THRESHOLD,
     CONF_RST_PIN,
     _validate_irq_pin,
     _validate_sx1262_pins,
+    _validate_sx1276_pins,
 )
 
 from esphome.config_validation import Invalid
@@ -85,3 +88,32 @@ class TestSx1262PinValidation:
         config = {}
         result = _validate_sx1262_pins(config)
         assert result is config
+
+
+class TestSx1276Validation:
+    """SX1276 radio requires rst_pin, narrows pa_power, and owns rssi_threshold."""
+
+    def test_sx1276_with_rssi_threshold_passes(self):
+        config = {
+            CONF_RADIO: "sx1276",
+            CONF_RST_PIN: {"number": 23},
+            CONF_PA_POWER: 17,
+            CONF_RSSI_THRESHOLD: -92,
+        }
+        result = _validate_sx1276_pins(config)
+        assert result is config
+
+    def test_sx1276_missing_rst_raises(self):
+        config = {CONF_RADIO: "sx1276"}
+        with pytest.raises(Invalid, match="rst_pin"):
+            _validate_sx1276_pins(config)
+
+    def test_rssi_threshold_on_cc1101_raises(self):
+        config = {CONF_RADIO: "cc1101", CONF_RSSI_THRESHOLD: -90}
+        with pytest.raises(Invalid, match="rssi_threshold"):
+            _validate_sx1276_pins(config)
+
+    def test_rssi_threshold_on_sx1262_raises(self):
+        config = {CONF_RADIO: "sx1262", CONF_RSSI_THRESHOLD: -90}
+        with pytest.raises(Invalid, match="rssi_threshold"):
+            _validate_sx1276_pins(config)
